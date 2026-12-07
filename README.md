@@ -105,6 +105,25 @@ GROQ_API_KEY=...
 
 For GitHub Actions, add the same keys as **repository secrets**.
 
+## 🧪 Testing
+
+```bash
+ruff check .        # lint
+pytest              # unit tests
+pytest --cov=agentweather --cov-report=term-missing   # with coverage
+```
+
+| Part | What is tested |
+|---|---|
+| Ingestion | API payload parsers (incl. missing keys and error responses), retry behaviour |
+| Features | EPA AQI breakpoints, source fusion priority, imputation rules, lag/rolling features, 24 h target shift (no leakage) |
+| Feature Store | Feature-group schemas, idempotent hourly writes, backfill/live parity |
+| Training | Time-based split, metrics, each model vs baseline, registry promotion gate |
+| Agents | Alert rule tables, LLM fallback chain, graph routing, drift triggers |
+| Dashboard | Streamlit `AppTest` for every tab |
+
+**Quality gates:** a `pre-push` Git hook blocks pushes when lint or tests fail. Branch protection on `dev`, `staging` and `main` blocks merging until the CI `lint-test` check passes.
+
 ## 🗂️ Project Structure
 
 ```

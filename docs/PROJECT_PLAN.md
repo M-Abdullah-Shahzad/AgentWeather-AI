@@ -39,6 +39,13 @@ Wind direction is modelled as `sin`/`cos` components and converted back to degre
 
 An `imputed_flags` bitmask column records which fields were filled.
 
+**Testing**
+- Parsers: recorded sample payloads for each API, including missing keys (no `rain` key → 0 mm, AQICN `"-"` → missing, error status → `ApiError`).
+- AQI: every EPA breakpoint boundary, gas unit conversion, out-of-scale cap, no-data case.
+- Fusion: hour alignment, source priority, empty or failed sources skipped.
+- Imputation: short / medium / long gaps, reindexing of missing hours, wind direction across 0°, flag bitmask.
+- Smoke run: 14 days of real Open-Meteo history through fuse → impute → features.
+
 ---
 
 ## 3. Feature Store design (Hopsworks)
@@ -56,6 +63,10 @@ An `imputed_flags` bitmask column records which fields were filled.
 
 **Feature view:** `weather_fv` v1 joins `weather_features` with labels `target_*`. Rows from the newest 24 h have no label, so they are used only for inference.
 
+**Testing**
+- Schema tests: every frame written to a feature group matches its declared columns, types and primary key (no nulls in keys, no duplicate `ts`).
+- The Hopsworks client is mocked in unit tests; one integration test (skipped without `HOPSWORKS_API_KEY`) writes to and reads back from a `*_test` feature group.
+
 ---
 
 ## 4. Pipelines
@@ -63,8 +74,12 @@ An `imputed_flags` bitmask column records which fields were filled.
 ### 4.1 Feature pipeline: `pipelines/feature_pipeline.py` (hourly)
 Fetch → validate → fuse → impute → engineer → insert into `raw_observations` and `weather_features` → then run the agent graph.
 
+**Testing:** end-to-end run with mocked APIs and a mocked feature store; idempotency (running the same hour twice gives one row); a source outage still produces a row.
+
 ### 4.2 Backfill: `pipelines/backfill.py` (one-off, manual dispatch)
 Uses the same transformation code as the hourly pipeline, run over a date range (target: ≥ 12 months). It creates the 24 h-shifted targets.
+
+**Testing:** the backfill and the hourly pipeline produce identical features for the same hour; date chunking has no gaps or overlaps; the target shift is exactly 24 h, with no leakage.
 
 ### 4.3 Training pipeline: `pipelines/training_pipeline.py` (daily + on drift)
 - Read `weather_fv`; time-based split: train = all but the last 30 days, validation = last 30 days.
@@ -78,6 +93,13 @@ Uses the same transformation code as the hourly pipeline, run over a date range 
 - Metrics: RMSE, MAE, R² per target and per model, plus skill relative to the baseline.
 - Registry: keep the best model per target. **A new model replaces the current one only if its validation RMSE is lower**; the decision is logged either way.
 - SHAP values are computed for the tree/linear models and saved as a model artifact for the dashboard.
+
+**Testing**
+- Time split: every validation timestamp is later than every training timestamp.
+- Each model trains and predicts on a small synthetic series with known structure and beats the persistence baseline on it.
+- Metric functions are checked against hand-computed RMSE / MAE / R².
+- Registry gate: a worse model is **not** promoted; a better one is; the decision is logged either way.
+- Wind direction and rain probability outputs stay in range (0–360°, 0–1).
 
 ---
 
@@ -99,6 +121,12 @@ START → load_state → forecast_agent → alert_agent ─┬─ (new alert or 
 
 **LLM resilience:** primary Groq model → fallback Groq model → deterministic template. Every attempt goes to `agent_call_log`; failures also go to `agent_failure_log`.
 
+**Testing**
+- Alert rules: a table-driven test per metric and threshold, for each of the three audiences.
+- LLM fallbacks: a fake LLM that times out or errors → the backup model is tried, then the template; every attempt is logged with its status.
+- Graph routing: the report runs after a new alert or in the daily slot and is skipped otherwise; the state is persisted at the end of every run.
+- Drift: synthetic shifted data crosses the threshold and triggers a dispatch; unshifted data does not.
+
 ---
 
 ## 6. CI/CD (GitHub Actions)
@@ -112,6 +140,16 @@ START → load_state → forecast_agent → alert_agent ─┬─ (new alert or 
 
 All secrets come from repository secrets. Actions are pinned to commit SHAs and each workflow gets least-privilege `permissions:`.
 
+**Testing gates: nothing is pushed or merged unless the tests pass**
+
+| Gate | Where | Blocks |
+|---|---|---|
+| `pre-push` hook (`.githooks/pre-push`) | Local machine | `git push` when `ruff check` or `pytest` fails |
+| CI `lint-test` job | GitHub Actions | Marks the PR red |
+| Branch protection on `dev`, `staging`, `main` | GitHub | Merging a PR until `lint-test` passes; direct pushes; also applies to admins |
+
+Every PR uses the template in `.github/pull_request_template.md`, which has a required **Testing** section.
+
 ---
 
 ## 7. Dashboard (Streamlit Community Cloud)
@@ -123,6 +161,8 @@ All secrets come from repository secrets. Actions are pinned to commit SHAs and 
 | **EDA** | Distributions, seasonality, correlations, missing-data map |
 | **Explainability** | SHAP summary + per-forecast waterfall |
 | **Monitoring** | Drift events, drift scores vs thresholds, model metrics history, failed LLM calls |
+
+**Testing:** Streamlit `AppTest` runs every tab with fixture data and checks that it renders without exceptions; data-loading functions are unit-tested; the deployed URL gets a manual check on each `main` release.
 
 ---
 
@@ -143,17 +183,17 @@ Scheduled workflows run on the default branch (`main`) only.
 
 ## 9. Milestones
 
-| # | Branch | Deliverable |
-|---|---|---|
-| M0 | `feature/setup` | Repo, environment, plan, README, diagrams ✅ |
-| M1 | `feature/ingestion` | API clients, fusion, imputation, feature engineering + unit tests |
-| M2 | `feature/feature-store` | Hopsworks feature groups, hourly pipeline, backfill |
-| M3 | `feature/eda` | EDA notebook + findings for the report |
-| M4 | `feature/training` | Baseline, SARIMAX, Ridge/RF, LSTM, evaluation, registry gate, SHAP |
-| M5 | `feature/agents` | LangGraph graph, four agents, LLM fallbacks, all logs |
-| M6 | `feature/cicd` | GitHub Actions workflows, drift → training dispatch |
-| M7 | `feature/dashboard` | Streamlit app, deployed publicly |
-| M8 | `docs/report` | Final report: data sources, imputation, models, issues and fixes, agent performance |
+| # | Branch | Deliverable | Testing (must pass before merge) |
+|---|---|---|---|
+| M0 | `feature/setup` | Repo, environment, plan, README, diagrams ✅ | Config tests, lint |
+| M1 | `feature/ingestion` | API clients, fusion, imputation, feature engineering | Parser, AQI, fusion, imputation, feature/target tests + real-data smoke run |
+| M2 | `feature/feature-store` | Hopsworks feature groups, hourly pipeline, backfill | Schema tests, mocked pipeline run, idempotency, backfill/live parity |
+| M3 | `feature/eda` | EDA notebook + findings for the report | Notebook executes top to bottom in CI |
+| M4 | `feature/training` | Baseline, SARIMAX, Ridge/RF, LSTM, evaluation, registry gate, SHAP | Split, metric, per-model and registry-gate tests |
+| M5 | `feature/agents` | LangGraph graph, four agents, LLM fallbacks, all logs | Alert-rule tables, fallback chain, routing, drift trigger |
+| M6 | `feature/cicd` | GitHub Actions workflows, drift → training dispatch | Workflow lint (actionlint), dry-run via `workflow_dispatch` |
+| M7 | `feature/dashboard` | Streamlit app, deployed publicly | `AppTest` per tab with fixture data |
+| M8 | `docs/report` | Final report: data sources, imputation, models, issues and fixes, agent performance | Links and figures checked |
 
 ---
 
