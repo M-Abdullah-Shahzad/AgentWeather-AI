@@ -12,17 +12,17 @@ def _hours(n):
 
 
 def test_fuse_priority_and_hour_alignment():
-    primary = pd.DataFrame({"ts": [T0 + pd.Timedelta(minutes=10)], "temperature_c": [20.0]})
+    primary = pd.DataFrame({"ts": [T0 + pd.Timedelta(10, unit="min")], "temperature_c": [20.0]})
     secondary = pd.DataFrame(
         {
-            "ts": [T0, T0 + pd.Timedelta(hours=1)],
+            "ts": [T0, T0 + pd.Timedelta(1, unit="h")],
             "temperature_c": [99.0, 21.0],
             "pm2_5": [9.0, 10.0],
         }
     )
     out = fuse([primary, secondary]).set_index("ts")
     assert out.loc[T0, "temperature_c"] == 20.0  # primary wins
-    assert out.loc[T0 + pd.Timedelta(hours=1), "temperature_c"] == 21.0  # gap filled
+    assert out.loc[T0 + pd.Timedelta(1, unit="h"), "temperature_c"] == 21.0  # gap filled
     assert out.loc[T0, "aqi"] == 50  # computed from pm2_5 = 9.0
     assert (out["aqi"] == out["aqi_calc"]).all()
 
@@ -88,7 +88,7 @@ def test_long_gap_left_missing():
 
 
 def test_missing_hours_are_reindexed():
-    df = pd.DataFrame({"ts": [T0, T0 + pd.Timedelta(hours=2)], "humidity_pct": [40.0, 60.0]})
+    df = pd.DataFrame({"ts": [T0, T0 + pd.Timedelta(2, unit="h")], "humidity_pct": [40.0, 60.0]})
     out = impute(df)
     assert len(out) == 3
     assert out["humidity_pct"].iloc[1] == 40.0
@@ -101,6 +101,6 @@ def test_wind_direction_carried_without_arithmetic():
 
 def test_fuse_averages_wind_direction_as_vector():
     """Regression (#8): 350° and 10° in the same hour average to ~0°, not 180°."""
-    w = pd.DataFrame({"ts": [T0, T0 + pd.Timedelta(minutes=30)], "wind_dir_deg": [350.0, 10.0]})
+    w = pd.DataFrame({"ts": [T0, T0 + pd.Timedelta(30, unit="min")], "wind_dir_deg": [350.0, 10.0]})
     d = fuse([w])["wind_dir_deg"].iloc[0]
     assert d < 1e-6 or d > 360 - 1e-6

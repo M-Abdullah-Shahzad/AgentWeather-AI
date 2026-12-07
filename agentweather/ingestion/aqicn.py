@@ -29,7 +29,7 @@ def parse_time(t: dict) -> pd.Timestamp:
         return pd.Timestamp(t["iso"]).tz_convert("UTC").floor("h")
     sign = -1 if t["tz"].startswith("-") else 1
     hh, mm = t["tz"].lstrip("+-").split(":")
-    offset = pd.Timedelta(hours=int(hh), minutes=int(mm)) * sign
+    offset = pd.Timedelta(int(hh) * 60 + int(mm), unit="min") * sign
     return (pd.Timestamp(t["v"], unit="s", tz="UTC") - offset).floor("h")
 
 

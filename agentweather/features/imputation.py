@@ -59,7 +59,7 @@ def _impute_series(s: pd.Series, medium: str | None) -> pd.Series:
     elif medium == "previous_day" and medium_mask.any():
         # In time order, so a filled value can seed the next day's gap.
         for ts in out.index[medium_mask]:
-            prev = ts - pd.Timedelta(hours=24)
+            prev = ts - pd.Timedelta(24, unit="h")
             if prev in out.index and not pd.isna(out.at[prev]):
                 out.at[ts] = out.at[prev]
     return out
