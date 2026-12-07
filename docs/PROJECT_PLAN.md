@@ -30,7 +30,7 @@ Wind direction is modelled as `sin`/`cos` components and converted back to degre
 | Historical weather (backfill) | Open-Meteo Archive API | OpenWeather's history API is paid; Open-Meteo is free and has the same variables |
 | Historical pollutants (backfill) | OpenWeather Air Pollution History | Available from Nov 2020 |
 
-**Fusion rule:** compute US EPA AQI from OpenWeather pollutant concentrations. When AQICN reports a value for the same hour, keep both as separate features (`aqi_owm`, `aqi_aqicn`). The target `aqi` uses AQICN when present and OpenWeather otherwise (source priority). Every source is floored to the hour (UTC) before joining.
+**Fusion rule:** every source is floored to the hour (UTC). When two sources provide the same column, the higher-priority source wins and the others only fill its gaps (live: OpenWeather → Open-Meteo; backfill: OpenWeather pollution history → Open-Meteo air quality). `aqi_calc` is the US EPA AQI (2024 breakpoints) computed from the fused pollutant concentrations. The target `aqi` always equals `aqi_calc`, so training and live data share one definition. AQICN has no history, so its station value is kept as a separate feature (`aqi_aqicn`) instead of the target.
 
 **Imputation:**
 1. Gaps ≤ 3 h: time-based linear interpolation.
