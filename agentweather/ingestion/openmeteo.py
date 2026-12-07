@@ -74,8 +74,17 @@ def fetch_air_quality_history(lat: float, lon: float, start: date, end: date) ->
     return parse_hourly(payload, _AQ_VARS)
 
 
-def fetch_current_uv(lat: float, lon: float) -> float | None:
+def parse_current_uv(payload: dict) -> pd.DataFrame | None:
+    current = payload.get("current") or {}
+    if current.get("uv_index") is None or not current.get("time"):
+        return None
+    ts = pd.Timestamp(current["time"], tz="UTC").floor("h")  # requested with timezone=UTC
+    return pd.DataFrame([{TS: ts, "uv_index": float(current["uv_index"])}])
+
+
+def fetch_current_uv(lat: float, lon: float) -> pd.DataFrame | None:
+    """Current UV index stamped with Open-Meteo's own observation time."""
     payload = get_json(
         FORECAST, {"latitude": lat, "longitude": lon, "current": "uv_index", "timezone": "UTC"}
     )
-    return (payload.get("current") or {}).get("uv_index")
+    return parse_current_uv(payload)

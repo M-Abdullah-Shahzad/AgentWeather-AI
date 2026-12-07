@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from agentweather.features.engineering import (
     TARGET_SOURCES,
@@ -51,3 +52,24 @@ def test_wind_dir_roundtrip():
     deg = np.array([0.0, 90.0, 180.0, 359.0])
     rad = np.deg2rad(deg)
     np.testing.assert_allclose(wind_dir_from_components(np.sin(rad), np.cos(rad)), deg, atol=1e-9)
+
+
+def test_missing_hour_is_rejected():
+    """Regression (#4): with a missing hour, shift(-24) would point 25 h ahead."""
+    df = _frame().drop(index=10)
+    with pytest.raises(ValueError, match="contiguous"):
+        build_features(df)
+
+
+def test_duplicate_hour_is_rejected():
+    df = _frame()
+    df = pd.concat([df, df.iloc[[5]]])
+    with pytest.raises(ValueError, match="duplicate"):
+        build_features(df)
+
+
+def test_redundant_columns_excluded_from_features():
+    """Regression (#9): raw degrees and the duplicate AQI column are not model inputs."""
+    cols = feature_columns(build_features(_frame()))
+    assert "wind_dir_deg" not in cols and "aqi_calc" not in cols
+    assert {"wind_dir_sin", "wind_dir_cos", "aqi"} <= set(cols)

@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The six forecast targets. Precipitation has two outputs (amount + probability),
@@ -21,20 +22,23 @@ FORECAST_HORIZON_HOURS = 24
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    """Credentials are `SecretStr`: they print as `**********` and must be read with
+    `.get_secret_value()`. Blank values in `.env` (e.g. `CITY_LAT=`) count as unset."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
     city_name: str = ""
     city_lat: float | None = None
     city_lon: float | None = None
     timezone: str = "UTC"
 
-    openweather_api_key: str = ""
-    aqicn_api_token: str = ""
+    openweather_api_key: SecretStr = SecretStr("")
+    aqicn_api_token: SecretStr = SecretStr("")
 
-    hopsworks_api_key: str = ""
+    hopsworks_api_key: SecretStr = SecretStr("")
     hopsworks_project: str = ""
 
-    groq_api_key: str = ""
+    groq_api_key: SecretStr = SecretStr("")
     llm_model: str = "llama-3.3-70b-versatile"
     llm_fallback_model: str = "llama-3.1-8b-instant"
     llm_timeout_seconds: int = 30
@@ -42,7 +46,7 @@ class Settings(BaseSettings):
     data_drift_psi_threshold: float = 0.2
     model_drift_ratio_threshold: float = 1.5
 
-    gh_dispatch_token: str = ""
+    gh_dispatch_token: SecretStr = SecretStr("")
     gh_repository: str = "M-Abdullah-Shahzad/AgentWeather-AI"
 
 

@@ -82,8 +82,16 @@ def fetch_air_pollution_history(
     return parse_air_pollution(payload)
 
 
-def fetch_uv_onecall(lat: float, lon: float, api_key: str) -> float | None:
-    """Current UV index from One Call 3.0. Returns None if the plan doesn't include it."""
+def parse_onecall_uv(payload: dict) -> pd.DataFrame | None:
+    current = payload.get("current") or {}
+    if current.get("uvi") is None or current.get("dt") is None:
+        return None
+    return pd.DataFrame([{TS: _hour(current["dt"]), "uv_index": float(current["uvi"])}])
+
+
+def fetch_uv_onecall(lat: float, lon: float, api_key: str) -> pd.DataFrame | None:
+    """Current UV index (stamped with its measurement time) from One Call 3.0.
+    Returns None if the subscription doesn't include One Call."""
     try:
         payload = get_json(
             f"{BASE}/3.0/onecall",
@@ -96,4 +104,4 @@ def fetch_uv_onecall(lat: float, lon: float, api_key: str) -> float | None:
         )
     except ApiError:
         return None
-    return (payload.get("current") or {}).get("uvi")
+    return parse_onecall_uv(payload)

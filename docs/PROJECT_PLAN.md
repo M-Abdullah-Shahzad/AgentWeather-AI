@@ -32,10 +32,10 @@ Wind direction is modelled as `sin`/`cos` components and converted back to degre
 
 **Fusion rule:** every source is floored to the hour (UTC). When two sources provide the same column, the higher-priority source wins and the others only fill its gaps (live: OpenWeather → Open-Meteo; backfill: OpenWeather pollution history → Open-Meteo air quality). `aqi_calc` is the US EPA AQI (2024 breakpoints) computed from the fused pollutant concentrations. The target `aqi` always equals `aqi_calc`, so training and live data share one definition. AQICN has no history, so its station value is kept as a separate feature (`aqi_aqicn`) instead of the target.
 
-**Imputation:**
-1. Gaps ≤ 3 h: time-based linear interpolation.
-2. Gaps 3–24 h: same hour from the previous day (seasonal carry-forward).
-3. Longer gaps: rows are dropped from training and flagged `imputed=True`.
+**Imputation** (every rule uses only past values, so training data is filled exactly as live data is at forecast time):
+1. Gaps ≤ 3 h: carry the last observed value forward.
+2. Gaps 3–24 h: temperature, humidity, UV and pollutants (daily cycle) take the value from 24 h earlier; wind, pressure and cloud cover carry the last value forward; precipitation is left missing.
+3. Longer gaps: left missing; those rows are dropped from training.
 
 An `imputed_flags` bitmask column records which fields were filled.
 
@@ -43,7 +43,9 @@ An `imputed_flags` bitmask column records which fields were filled.
 - Parsers: recorded sample payloads for each API, including missing keys (no `rain` key → 0 mm, AQICN `"-"` → missing, error status → `ApiError`).
 - AQI: every EPA breakpoint boundary, gas unit conversion, out-of-scale cap, no-data case.
 - Fusion: hour alignment, source priority, empty or failed sources skipped.
-- Imputation: short / medium / long gaps, reindexing of missing hours, wind direction across 0°, flag bitmask.
+- Imputation: short / medium / long gaps, no use of future values, gaps at the newest hours, per-column strategies, flag bitmask.
+- Security: API keys are redacted from error messages, logs and source status; settings never print keys.
+- Time handling: AQICN local time → UTC; backfill never stores provisional or future hours.
 - Smoke run: 14 days of real Open-Meteo history through fuse → impute → features.
 
 ---
