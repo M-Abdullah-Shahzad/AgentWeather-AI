@@ -1,0 +1,33 @@
+# AgentWeather runtime dependencies (Python 3.13)
+
+# --- Core data ---
+numpy>=2.1
+pandas>=2.2
+pyarrow>=17.0
+requests>=2.32
+tenacity>=9.0
+python-dotenv>=1.0
+pydantic>=2.9
+pydantic-settings>=2.5
+
+# --- Feature Store & Model Registry ---
+hopsworks[python]>=4.2
+
+# --- Modelling ---
+scikit-learn>=1.5
+statsmodels>=0.14          # SARIMAX
+torch>=2.5                 # LSTM (CPU wheel is enough)
+joblib>=1.4
+scipy>=1.14                # drift tests (KS, PSI helpers)
+
+# --- Explainability ---
+shap>=0.46
+
+# --- Agentic layer ---
+langgraph>=1.0
+langchain-core>=1.0
+langchain-groq>=1.0
+
+# --- Dashboard ---
+streamlit>=1.40
+plotly>=5.24

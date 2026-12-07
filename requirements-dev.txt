@@ -1,0 +1,9 @@
+-r requirements.txt
+
+pytest>=8.3
+pytest-cov>=5.0
+ruff>=0.7
+pre-commit>=4.0
+jupyterlab>=4.2
+matplotlib>=3.9
+seaborn>=0.13

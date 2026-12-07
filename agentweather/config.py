@@ -1,0 +1,51 @@
+"""Central settings, loaded from environment variables / .env."""
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# The six forecast targets. Precipitation has two outputs (amount + probability),
+# wind has two (speed + direction), giving eight model outputs in total.
+TARGETS: list[str] = [
+    "aqi",
+    "temperature_c",
+    "precip_mm",
+    "rain_probability",
+    "humidity_pct",
+    "uv_index",
+    "wind_speed_ms",
+    "wind_dir_deg",
+]
+
+FORECAST_HORIZON_HOURS = 24
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    city_name: str = ""
+    city_lat: float | None = None
+    city_lon: float | None = None
+    timezone: str = "UTC"
+
+    openweather_api_key: str = ""
+    aqicn_api_token: str = ""
+
+    hopsworks_api_key: str = ""
+    hopsworks_project: str = ""
+
+    groq_api_key: str = ""
+    llm_model: str = "llama-3.3-70b-versatile"
+    llm_fallback_model: str = "llama-3.1-8b-instant"
+    llm_timeout_seconds: int = 30
+
+    data_drift_psi_threshold: float = 0.2
+    model_drift_ratio_threshold: float = 1.5
+
+    gh_dispatch_token: str = ""
+    gh_repository: str = "M-Abdullah-Shahzad/AgentWeather-AI"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

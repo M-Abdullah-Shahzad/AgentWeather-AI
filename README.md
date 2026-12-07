@@ -1,0 +1,160 @@
+<div align="center">
+
+# 🌦️ AgentWeather AI
+
+**24-hour-ahead weather and air-quality forecasting on a serverless ML stack, with a LangGraph agent layer that forecasts, raises alerts, writes news-style reports and watches for drift.**
+
+[![CI](https://github.com/M-Abdullah-Shahzad/AgentWeather-AI/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/M-Abdullah-Shahzad/AgentWeather-AI/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.13-3776AB?logo=python&logoColor=white)
+![Hopsworks](https://img.shields.io/badge/Feature%20Store-Hopsworks-1EB182)
+![LangGraph](https://img.shields.io/badge/agents-LangGraph-1C3C3C)
+![Streamlit](https://img.shields.io/badge/dashboard-Streamlit-FF4B4B?logo=streamlit&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
+[Live Dashboard](#-dashboard) · [Architecture](#-architecture) · [Agents](#-agentic-layer) · [Quick Start](#-quick-start) · [Project Plan](docs/PROJECT_PLAN.md)
+
+</div>
+
+---
+
+## 📌 Overview
+
+AgentWeather forecasts **six weather and air-quality metrics** for one city over the next 24 hours. It runs as a fully automated pipeline: hourly data collection, feature engineering, daily model training and a public dashboard. Four agents in a single LangGraph graph turn the forecasts into alerts and reports, and every decision they make is logged.
+
+| Metric | Output | Unit |
+|---|---|---|
+| 🏭 Air Quality Index | `aqi` | US EPA AQI |
+| 🌡️ Temperature | `temperature_c` | °C |
+| 🌧️ Precipitation | `precip_mm`, `rain_probability` | mm/h, 0–1 |
+| 💧 Humidity | `humidity_pct` | % |
+| ☀️ UV Index | `uv_index` | index |
+| 🌬️ Wind | `wind_speed_ms`, `wind_dir_deg` | m/s, ° |
+
+## ✨ Features
+
+- **Automated feature pipeline:** pulls data from OpenWeather and AQICN every hour, fuses and time-aligns the sources, fills gaps with a documented imputation strategy, and adds time, lag, rolling and rate-of-change features.
+- **Historical backfill:** the same transformation code runs over past dates, with 24 h-shifted targets.
+- **Multi-family modelling:** SARIMAX (statistical), Ridge and Random Forest (classical ML) and an LSTM (deep learning), each benchmarked against a 24 h persistence baseline using RMSE, MAE and R².
+- **Gated Model Registry:** a new model replaces the current one only if it scores better on validation.
+- **Agentic layer:** Forecast, Alert, Weather Report and Drift agents share state through a Forecast Ledger.
+- **LLM fallbacks:** primary model → backup model → deterministic template, so the system still produces output when the LLM is unavailable.
+- **Full observability:** forecast ledger, LLM call log, failure log and drift log, all stored in the Feature Store.
+- **Explainability:** SHAP explanations for each forecast, shown on the dashboard.
+
+## 🏗️ Architecture
+
+![AgentWeather system architecture](docs/diagrams/system-architecture.svg)
+
+| Layer | Technology |
+|---|---|
+| Data sources | OpenWeather API, AQICN API, Open-Meteo (historical backfill) |
+| Feature Store & Model Registry | Hopsworks |
+| Modelling | statsmodels (SARIMAX), scikit-learn, PyTorch (LSTM) |
+| Explainability | SHAP |
+| Agents | LangGraph + Groq LLM API |
+| Orchestration | GitHub Actions (hourly + daily cron, drift-triggered dispatch) |
+| Dashboard | Streamlit Community Cloud |
+
+## 🤖 Agentic Layer
+
+![LangGraph agent run](docs/diagrams/agent-graph.svg)
+
+| Agent | Runs | Responsibility |
+|---|---|---|
+| **Forecast Agent** | Hourly, after ingestion | Loads the latest features and best models, produces the 24 h forecast for every metric, writes it to the Forecast Ledger |
+| **Alert Agent** | Every run | Applies fixed hazard rules to all six metrics and writes alerts for the **general public**, **sensitive groups** and **outdoor workers** |
+| **Weather Report Agent** | Daily, and after any new alert | Writes one news-style weather report from the forecasts and alerts |
+| **Drift Agent** | Every run | Checks **data drift** (live features vs training features) and **model drift** (recent error vs validation error); above the threshold it logs the event, alerts the team and dispatches a retraining run |
+
+## 📊 Dashboard
+
+> 🔗 **Live URL:** _coming soon (deployed on Streamlit Community Cloud)_
+
+- 24-hour forecasts for all six metrics and the news-style weather report
+- **Agent Activity** panel with live alerts by audience
+- Exploratory data analysis for every metric
+- SHAP explanations
+- Drift events, model metrics and failed agent calls
+
+## 🚀 Quick Start
+
+**Prerequisites:** Python 3.13, Git, and free API keys for [OpenWeather](https://openweathermap.org/api), [AQICN](https://aqicn.org/api/), [Hopsworks](https://www.hopsworks.ai/) and [Groq](https://console.groq.com/).
+
+```bash
+git clone https://github.com/M-Abdullah-Shahzad/AgentWeather-AI.git
+cd AgentWeather-AI
+
+# Windows
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1
+# macOS / Linux
+bash scripts/setup.sh
+```
+
+The setup script creates a `.venv`, installs every dependency and copies `.env.example` to `.env`. Fill in your keys and city:
+
+```dotenv
+CITY_NAME=...
+CITY_LAT=...
+CITY_LON=...
+OPENWEATHER_API_KEY=...
+AQICN_API_TOKEN=...
+HOPSWORKS_API_KEY=...
+HOPSWORKS_PROJECT=...
+GROQ_API_KEY=...
+```
+
+For GitHub Actions, add the same keys as **repository secrets**.
+
+## 🗂️ Project Structure
+
+```
+AgentWeather-AI/
+├── agentweather/            # Core Python package
+│   ├── ingestion/           # OpenWeather, AQICN, Open-Meteo clients
+│   ├── features/            # Fusion, imputation, feature engineering
+│   ├── feature_store/       # Hopsworks feature groups & views
+│   ├── training/            # Baseline, SARIMAX, Ridge/RF, LSTM, evaluation
+│   ├── agents/              # LangGraph graph + four agents + LLM fallbacks
+│   ├── monitoring/          # Drift detection & logging
+│   └── config.py            # Settings loaded from .env
+├── pipelines/               # Entry points: feature, backfill, training, agents
+├── dashboard/               # Streamlit app
+├── notebooks/               # EDA
+├── tests/                   # Unit tests
+├── docs/                    # Project plan, report, diagrams
+├── scripts/                 # Environment setup
+└── .github/workflows/       # CI + scheduled pipelines
+```
+
+## 🔁 CI/CD & Branching
+
+| Workflow | Trigger | Purpose |
+|---|---|---|
+| `ci.yml` | Push / PR to `dev`, `staging`, `main` | Lint (ruff) + tests (pytest) |
+| `feature-pipeline.yml` | Hourly cron | Ingest → features → agent graph |
+| `training-pipeline.yml` | Daily cron + drift dispatch | Train, evaluate, register |
+| `backfill.yml` | Manual | Historical backfill |
+
+![Branching strategy](docs/diagrams/branching.svg)
+
+Work happens on `feature/*` branches cut from **`dev`**. Each release candidate is promoted to **`staging`** for an end-to-end check, then to **`main`** (production). See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## 🗺️ Roadmap
+
+- [x] Project setup, environment, plan and architecture
+- [ ] Data ingestion, fusion and imputation
+- [ ] Hopsworks feature pipeline + historical backfill
+- [ ] EDA
+- [ ] Model training, evaluation, registry gate and SHAP
+- [ ] LangGraph agents with LLM fallbacks and logging
+- [ ] GitHub Actions automation
+- [ ] Streamlit dashboard deployment
+- [ ] Final report
+
+## 📄 License
+
+Released under the [MIT License](LICENSE).
+
+<div align="center">
+Built by <a href="https://github.com/M-Abdullah-Shahzad">M. Abdullah Shahzad</a>
+</div>
