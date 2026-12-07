@@ -1,0 +1,15 @@
+# Whitelist: only what the images need enters the build context.
+# Everything else (.env, .venv, .git, notebooks, data, caches) stays out.
+*
+!agentweather/
+!tests/
+!pyproject.toml
+!requirements-pipeline.txt
+!requirements-ci.txt
+
+# Never send secrets, even if they end up inside a whitelisted folder.
+**/.env
+**/.env.*
+**/secrets.toml
+**/__pycache__/
+**/*.py[cod]

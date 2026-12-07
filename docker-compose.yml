@@ -1,0 +1,38 @@
+# AgentWeather services. Hopsworks stays the managed Feature Store (remote);
+# hourly/daily scheduling stays in GitHub Actions. No local database is needed.
+#
+#   docker compose run --rm pipeline check-config   # show loaded settings (secrets: set/unset)
+#   docker compose run --rm pipeline collect        # one live collection run
+#   docker compose --profile test run --rm test     # ruff + pytest inside the image
+#
+# Development overrides (live source mount): add -f docker-compose.dev.yml
+
+name: agentweather
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  pipeline:
+    build:
+      context: .
+      target: runtime
+    image: agentweather-pipeline:local
+    env_file:
+      - path: .env
+        required: false   # CI and first runs work without it; settings fall back to defaults
+    command: ["check-config"]
+    restart: "no"         # one-shot job; GitHub Actions does the scheduling
+    <<: *hardening
+
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    image: agentweather-test:local
+    restart: "no"
+    <<: *hardening
