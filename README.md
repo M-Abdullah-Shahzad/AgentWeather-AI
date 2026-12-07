@@ -105,12 +105,66 @@ GROQ_API_KEY=...
 
 For GitHub Actions, add the same keys as **repository secrets**.
 
+## 🐳 Docker
+
+Docker gives a reproducible environment for the pipeline code and the test suite. Hopsworks stays the managed Feature Store and GitHub Actions stays the scheduler, so there is no local database or cron container. The dashboard and agent services will be added to Compose when those components exist.
+
+| File | Purpose |
+|---|---|
+| `Dockerfile` | Multi-stage build: `runtime` (slim, non-root, no torch) and `test` (adds pytest + ruff) |
+| `docker-compose.yml` | `pipeline` service (one-shot CLI) and `test` service (profile `test`) |
+| `docker-compose.dev.yml` | Development override: mounts local source so edits apply without rebuilding |
+| `requirements-pipeline.txt` | Image dependencies: ingestion, features, Hopsworks client |
+| `.dockerignore` | Whitelist; `.env`, `.venv`, `.git` and data never enter the build |
+
+**Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL 2 backend on Windows) with Compose v2.24 or newer. Check with `docker compose version`.
+
+**Environment:** copy `.env.example` to `.env` and fill it in (`Copy-Item .env.example .env`). Compose passes it to containers at run time; it is never copied into an image.
+
+All commands below run from the repository root in Windows PowerShell:
+
+```powershell
+# Build
+docker compose build                       # pipeline image
+docker compose --profile test build        # pipeline + test images
+
+# Run
+docker compose run --rm pipeline check-config   # loaded settings (secrets shown only as set/unset)
+docker compose run --rm pipeline collect        # one live collection run, prints a summary
+
+# Tests (ruff + pytest inside the container)
+docker compose --profile test run --rm test
+
+# Development: use local source without rebuilding
+docker compose -f docker-compose.yml -f docker-compose.dev.yml run --rm pipeline collect
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile test run --rm test
+
+# Logs and cleanup
+docker compose logs pipeline               # logs of containers started with `up`
+docker compose down --remove-orphans       # stop and remove containers and network
+docker image rm agentweather-pipeline:local agentweather-test:local
+```
+
+`run --rm` prints output directly and removes the container afterwards. To keep a container for `docker compose logs`, use `docker compose up pipeline` instead.
+
+**Troubleshooting**
+
+| Symptom | Fix |
+|---|---|
+| `error during connect ... docker_engine` | Docker Desktop isn't running. Start it and wait for "Engine running". |
+| `CITY_LAT / CITY_LON are not set` | Fill `CITY_LAT` and `CITY_LON` in `.env`, or pass `-e CITY_LAT=... -e CITY_LON=...`. |
+| `env_file ... required` / unknown `path` key | Compose is older than v2.24. Update Docker Desktop. |
+| Code changes not picked up | Rebuild (`docker compose build`) or use the `docker-compose.dev.yml` override. |
+| `source openweather: error` | Check the key in `.env`. Error details are hidden on purpose because they can contain the request URL. |
+| Slow first build | `hopsworks[python]` pulls pyarrow and deltalake. Later builds reuse the cached layer. |
+
 ## 🧪 Testing
 
 ```bash
 ruff check .        # lint
 pytest              # unit tests
 pytest --cov=agentweather --cov-report=term-missing   # with coverage
+docker compose --profile test run --rm test           # same checks inside Docker
 ```
 
 | Part | What is tested |

@@ -33,3 +33,26 @@ jobs:
         run: ruff check .
       - name: Test
         run: pytest --cov=agentweather --cov-report=term-missing
+
+  docker:
+    # Validates the Docker setup. Builds locally on the runner; never pushes images.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Validate compose files
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile test config --quiet
+      - name: Build images
+        run: docker compose --profile test build
+      - name: Lint and test inside the test image
+        run: docker compose --profile test run --rm test
+      - name: Smoke test the pipeline image
+        run: docker compose run --rm -e CITY_LAT=0 -e CITY_LON=0 pipeline check-config
+      - name: Image contains no .env and runs as non-root
+        run: |
+          docker run --rm --entrypoint sh agentweather-pipeline:local -c \
+            'test "$(id -u)" != 0 && ! find / -name ".env*" -not -path "/proc/*" 2>/dev/null | grep -q .'
