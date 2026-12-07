@@ -1,0 +1,25 @@
+#!/bin/sh
+# Blocks `git push` when lint or tests fail.
+# Enabled by scripts/setup.* via: git config core.hooksPath .githooks
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+  PY=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+else
+  PY="python"
+fi
+
+echo "pre-push: ruff check"
+if ! "$PY" -m ruff check .; then
+  echo "pre-push: lint failed - push blocked." >&2
+  exit 1
+fi
+
+echo "pre-push: pytest"
+if ! "$PY" -m pytest -q; then
+  echo "pre-push: tests failed - push blocked." >&2
+  exit 1
+fi
+
+echo "pre-push: all checks passed."
