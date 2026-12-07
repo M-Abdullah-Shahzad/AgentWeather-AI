@@ -1,0 +1,173 @@
+"""The one transformation path shared by backfill and hourly ingestion.
+
+raw rows (per source, per hour) → fuse (fixed source priority) → impute → build_features
+→ split into `weather_features` rows and `weather_targets` rows.
+
+Backfill and the hourly run differ only in which hours they pass in and which rows
+they keep. Because imputation and feature engineering are causal and the hourly
+window (WINDOW_HOURS) covers every lookback, both produce identical features for
+the same hour (see tests/test_pipeline_parity.py).
+"""
+
+from datetime import date, timedelta
+
+import pandas as pd
+
+from agentweather.config import FORECAST_HORIZON_HOURS
+from agentweather.feature_store.schemas import (
+    RAW_OBSERVATIONS,
+    TARGET_COLS,
+    WEATHER_FEATURES,
+    WEATHER_TARGETS,
+    null_out_of_range,
+)
+from agentweather.features.engineering import build_features
+from agentweather.features.fusion import fuse, normalise_source
+from agentweather.features.imputation import impute
+from agentweather.features.schema import POLLUTANT_COLS, QUALITY_COLS, TS, WEATHER_COLS
+from agentweather.ingestion.collect import Collection
+
+# Raw window an hourly run rebuilds features from. 7 days covers the 24 h lags and
+# rolling windows and the "same hour yesterday" imputation chains with margin.
+WINDOW_HOURS = 168
+HOUR = pd.Timedelta(1, unit="h")
+HORIZON = pd.Timedelta(FORECAST_HORIZON_HOURS, unit="h")
+
+# Highest priority first. Live and historical sources never disagree on order, so a
+# window mixing backfilled and live hours fuses exactly as each would on its own.
+SOURCE_PRIORITY = [
+    "owm_weather",
+    "owm_air",
+    "owm_uv",
+    "owm_air_history",
+    "openmeteo_weather",
+    "openmeteo_uv",
+    "openmeteo_air",
+    "aqicn",
+]
+
+RAW_VALUE_COLS = WEATHER_COLS + POLLUTANT_COLS + ["aqi_aqicn"]
+
+
+def hours(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
+    return pd.date_range(start, end, freq="h", tz="UTC", name=TS)
+
+
+def raw_rows(
+    collection: Collection, run_id: str, ingested_at: pd.Timestamp
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Collected frames as `raw_observations` rows: one row per (source, hour),
+    out-of-range values nulled. Returns the rows and the nulled count per column."""
+    frames = []
+    for name, df in collection.raw.items():
+        norm = normalise_source(df.drop(columns=["source"], errors="ignore"))
+        norm = norm.reindex(columns=[TS, *RAW_VALUE_COLS])
+        norm.insert(0, "source", name)
+        frames.append(norm)
+    if not frames:
+        return pd.DataFrame(columns=RAW_OBSERVATIONS.column_names), {}
+    raw = pd.concat(frames, ignore_index=True)
+    raw, nulled = null_out_of_range(raw)
+    raw["run_id"] = run_id
+    raw["ingested_at"] = ingested_at
+    return raw[RAW_OBSERVATIONS.column_names], nulled
+
+
+def merge_raw(*frames: pd.DataFrame) -> pd.DataFrame:
+    """Union of raw frames; for the same (source, ts) the later frame wins."""
+    parts = [f for f in frames if f is not None and not f.empty]
+    if not parts:
+        return pd.DataFrame(columns=RAW_OBSERVATIONS.column_names)
+    out = pd.concat(parts, ignore_index=True)
+    out[TS] = pd.to_datetime(out[TS], utc=True)
+    return out.drop_duplicates(["source", TS], keep="last").reset_index(drop=True)
+
+
+def _priority(source: str) -> tuple[int, str]:
+    rank = SOURCE_PRIORITY.index(source) if source in SOURCE_PRIORITY else len(SOURCE_PRIORITY)
+    return rank, source
+
+
+def fuse_raw(raw: pd.DataFrame) -> pd.DataFrame:
+    frames = []
+    for source in sorted(raw["source"].dropna().unique(), key=_priority):
+        part = raw[raw["source"] == source]
+        frames.append(part[[TS, *RAW_VALUE_COLS]].astype({c: "float64" for c in RAW_VALUE_COLS}))
+    return fuse(frames)
+
+
+def build(raw: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    """Features and targets for every hour in [start, end] from the raw rows given.
+
+    Hours with no raw row at all still get a row (imputed from the past where the
+    rules allow), so a full outage at the newest hour still produces features.
+    """
+    if not raw.empty:
+        t = pd.to_datetime(raw[TS], utc=True)
+        raw = raw.assign(**{TS: t})[(t >= start) & (t <= end)]
+    fused = fuse_raw(raw) if not raw.empty else fuse([])
+    frame = pd.DataFrame({TS: hours(start, end)}).merge(fused, on=TS, how="left")
+    return build_features(impute(frame))
+
+
+def window_quality(
+    built_hours: pd.DatetimeIndex, present: set, delayed: set, window: int = WINDOW_HOURS
+) -> pd.DataFrame:
+    """Per hour t: how many of the `window` hours ending at t had no raw row, and how
+    many of those are delayed (written but not yet readable) rather than missing."""
+    idx = pd.DatetimeIndex(built_hours)
+    absent = pd.Series([h not in present for h in idx], index=idx, dtype="int64")
+    late = pd.Series([h in delayed for h in idx], index=idx, dtype="int64")
+    missing = absent.rolling(window, min_periods=1).sum().astype("int64")
+    delayed_n = late.rolling(window, min_periods=1).sum().astype("int64")
+    # Hours before the first built hour are outside what we hold: count them as absent
+    before = pd.Series(range(len(idx)), index=idx)
+    missing = missing + (window - 1 - before).clip(lower=0)
+    return pd.DataFrame(
+        {
+            TS: idx,
+            "window_hours": window,
+            "window_missing_hours": missing.to_numpy(),
+            "window_delayed_hours": delayed_n.to_numpy(),
+            "window_complete": (delayed_n == 0).to_numpy(),
+        }
+    )
+
+
+def feature_rows(
+    built: pd.DataFrame, quality: pd.DataFrame, run_mode: str, computed_at: pd.Timestamp
+) -> pd.DataFrame:
+    base = [c for c in WEATHER_FEATURES.column_names if c not in QUALITY_COLS]
+    out = built[base].merge(quality, on=TS, how="left")
+    out["run_mode"] = run_mode
+    out["computed_at"] = computed_at
+    return out[WEATHER_FEATURES.column_names]
+
+
+def target_rows(built: pd.DataFrame, computed_at: pd.Timestamp) -> pd.DataFrame:
+    """Rows whose label hour (ts + 24 h) is inside `built`."""
+    built = built.sort_values(TS).reset_index(drop=True)
+    out = built[[TS, *TARGET_COLS]].copy()
+    out["target_ts"] = out[TS] + HORIZON
+    out["target_imputed_flags"] = built["imputed_flags"].shift(-FORECAST_HORIZON_HOURS)
+    out = out[out["target_ts"] <= built[TS].max()].copy()
+    out["target_imputed_flags"] = out["target_imputed_flags"].astype("int64")
+    out["computed_at"] = computed_at
+    return out[WEATHER_TARGETS.column_names]
+
+
+def status_ok(status: str) -> bool:
+    """Source status → True for ok, False for an error; skipped/empty count as ok."""
+    return not status.startswith("error")
+
+
+def date_chunks(start: date, end: date, days: int) -> list[tuple[date, date]]:
+    """Consecutive inclusive [start, end] date ranges of at most `days` days."""
+    if end < start:
+        return []
+    chunks, cur = [], start
+    while cur <= end:
+        last = min(cur + timedelta(days=days - 1), end)
+        chunks.append((cur, last))
+        cur = last + timedelta(days=1)
+    return chunks

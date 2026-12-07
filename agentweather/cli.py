@@ -1,16 +1,23 @@
-"""Small read-only command line used by the Docker services.
+"""Command line for the pipelines (used locally, in Docker and in GitHub Actions).
 
-    python -m agentweather.cli check-config   # loaded settings, secrets shown as set/unset
-    python -m agentweather.cli collect        # one live collection run, summary only
+    python -m agentweather.cli check-config            # loaded settings, secrets as set/unset
+    python -m agentweather.cli collect                 # one live collection, summary only
+    python -m agentweather.cli check-hopsworks         # read-only Feature Store check
+    python -m agentweather.cli ingest                  # hourly run: raw → features → labels
+    python -m agentweather.cli backfill --start 2025-12-01 --end 2026-12-01
+    python -m agentweather.cli backfill --fill-gaps --days 30
+    python -m agentweather.cli check-gaps --days 30    # read-only: hours with no raw data
 
-Nothing here writes to Hopsworks; the feature pipeline entry points come later.
 Output never contains credential values or raw source error messages (which can
-include request URLs).
+include request URLs); source status is reduced to its category.
 """
 
 import argparse
 import logging
 import sys
+from datetime import date
+
+import pandas as pd
 
 from agentweather.config import Settings
 
@@ -69,16 +76,129 @@ def cmd_collect(s: Settings) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _store(s: Settings):
+    from agentweather.feature_store.store import HopsworksStore
+
+    return HopsworksStore(s)
+
+
+def print_report(report) -> None:
+    print(f"run_id={report.run_id} mode={report.mode} status={report.status}")
+    for name, st in sorted(report.source_status.items()):
+        print(f"source {name}: {status_category(st)}")
+    print(
+        f"rows raw={report.rows_raw} features={report.rows_features} targets={report.rows_targets}"
+    )
+    print(
+        f"window missing_hours={report.window_missing_hours} "
+        f"delayed_hours={report.window_delayed_hours}"
+    )
+    if report.nulled_values:
+        print(f"out-of-range values set to missing: {report.nulled_values}")
+    if report.mode == "hourly":
+        latency = "timed out" if report.visibility_timed_out else f"{report.visibility_latency_s}s"
+        print(f"raw write-to-read visibility: {latency}")
+    for note in report.notes:
+        print(f"note: {note}")
+
+
+def cmd_check_hopsworks(s: Settings) -> int:
+    for key, value in _store(s).check().items():
+        print(f"{key}: {value}")
+    return 0
+
+
+def cmd_ingest(s: Settings) -> int:
+    from agentweather.pipelines.hourly import run_hourly
+
+    report = run_hourly(s, _store(s))
+    print_report(report)
+    return 1 if report.status == "no_data" else 0
+
+
+def cmd_backfill(s: Settings, args: argparse.Namespace) -> int:
+    from agentweather.pipelines.backfill import fill_gaps_range, run_backfill
+
+    store = _store(s)
+    if args.fill_gaps:
+        span = fill_gaps_range(store, args.days)
+        if span is None:
+            print(f"no gaps in the last {args.days} days before the backfill cutoff")
+            return 0
+        start, end = span
+    else:
+        start, end = args.start, args.end
+    print(f"backfill {start} .. {end}")
+    report = run_backfill(s, store, start, end)
+    print_report(report)
+    return 0
+
+
+def cmd_check_gaps(s: Settings, days: int) -> int:
+    from agentweather.feature_store.schemas import RAW_OBSERVATIONS
+    from agentweather.features.schema import TS
+    from agentweather.ingestion.collect import history_cutoff
+    from agentweather.pipelines.quality import gap_ranges
+
+    now = pd.Timestamp.now(tz="UTC").floor("h")
+    start = now - pd.Timedelta(days, unit="D")
+    raw = _store(s).read(RAW_OBSERVATIONS, start, now)
+    present = set(pd.to_datetime(raw[TS], utc=True)) if not raw.empty else set()
+    gaps = gap_ranges(present, start, now)
+    print(
+        f"readable raw hours {len(present)} of {days * 24 + 1}; backfill cutoff {history_cutoff()}"
+    )
+    for first, last, n in gaps:
+        print(f"gap {first:%Y-%m-%d %H:00} .. {last:%Y-%m-%d %H:00} UTC ({n} h)")
+    if not gaps:
+        print("no gaps")
+    return 0
+
+
+def _date(text: str) -> date:
+    return date.fromisoformat(text)
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentweather")
-    parser.add_argument("command", choices=["check-config", "collect"])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("check-config")
+    sub.add_parser("collect")
+    sub.add_parser("check-hopsworks")
+    sub.add_parser("ingest")
+    bf = sub.add_parser("backfill")
+    bf.add_argument("--start", type=_date)
+    bf.add_argument("--end", type=_date)
+    bf.add_argument("--fill-gaps", action="store_true")
+    bf.add_argument("--days", type=int, default=30)
+    gaps = sub.add_parser("check-gaps")
+    gaps.add_argument("--days", type=int, default=30)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "backfill" and not args.fill_gaps and not (args.start and args.end):
+        parser.error("backfill needs --start and --end, or --fill-gaps")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
-    # Source-failure warnings can quote request URLs (with API keys); the per-source
-    # status printed by `collect` reports failures without the details.
+    # Source-failure warnings can quote request details; the per-source status
+    # printed by each command reports failures without them.
     logging.getLogger("agentweather.ingestion").setLevel(logging.ERROR)
     s = Settings()
-    return cmd_check_config(s) if args.command == "check-config" else cmd_collect(s)
+    commands = {
+        "check-config": lambda: cmd_check_config(s),
+        "collect": lambda: cmd_collect(s),
+        "check-hopsworks": lambda: cmd_check_hopsworks(s),
+        "ingest": lambda: cmd_ingest(s),
+        "backfill": lambda: cmd_backfill(s, args),
+        "check-gaps": lambda: cmd_check_gaps(s, args.days),
+    }
+    try:
+        return commands[args.command]()
+    except RuntimeError as exc:  # configuration problems (e.g. missing Hopsworks settings)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

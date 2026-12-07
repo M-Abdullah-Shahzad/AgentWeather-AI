@@ -1,0 +1,225 @@
+"""Hourly ingestion: collect the current hour, store it, and write features and labels.
+
+For run hour H:
+1. Collect live sources; write their rows to `raw_observations` (upsert).
+2. Read readable raw rows for the window [H - 191 h, H - 1 h] and add this run's rows.
+3. Classify every absent hour as delayed or missing (see quality.py).
+4. Build features with the shared transformation (core.build) and write:
+   * the feature row for H, plus repairs: rows of the last 24 h that were written
+     with an incomplete window and can now be computed completely;
+   * label rows for t in [H - 48 h, H - 24 h] whose label hour is readable.
+5. Measure how long this run's raw rows take to become readable.
+6. Write one `ingestion_log` row (source status, counts, quality, latency).
+
+Every write is an upsert on the primary key, so a retried run never duplicates rows.
+"""
+
+import json
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+from agentweather.config import Settings
+from agentweather.feature_store.schemas import (
+    INGESTION_LOG,
+    RAW_OBSERVATIONS,
+    WEATHER_FEATURES,
+    WEATHER_FV,
+    WEATHER_TARGETS,
+)
+from agentweather.feature_store.store import FeatureStore
+from agentweather.features.schema import TS
+from agentweather.ingestion.collect import Collection, collect_live
+from agentweather.pipelines import core
+from agentweather.pipelines.quality import classify_absent
+
+log = logging.getLogger(__name__)
+
+REPAIR_HOURS = 24
+# Extra history so every repaired row's own 7-day window is in memory
+READ_HOURS = core.WINDOW_HOURS + REPAIR_HOURS
+
+
+def status_category(status: str) -> str:
+    return status.split(":", 1)[0].strip()
+
+
+@dataclass
+class RunReport:
+    run_id: str
+    run_hour: pd.Timestamp
+    mode: str
+    source_status: dict[str, str] = field(default_factory=dict)
+    nulled_values: dict[str, int] = field(default_factory=dict)
+    rows_raw: int = 0
+    rows_features: int = 0
+    rows_targets: int = 0
+    window_missing_hours: int = 0
+    window_delayed_hours: int = 0
+    visibility_latency_s: float | None = None
+    visibility_timed_out: bool = False
+    status: str = "ok"
+    notes: list[str] = field(default_factory=list)
+
+
+def wait_until_visible(
+    store: FeatureStore,
+    hour: pd.Timestamp,
+    expected: int,
+    timeout_s: float,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    first_wait_s: float = 5.0,
+) -> tuple[float | None, bool]:
+    """Poll until `expected` raw rows for `hour` are readable.
+    Returns (latency in seconds or None, timed_out)."""
+    if expected == 0 or timeout_s <= 0:
+        return None, False
+    t0, wait = clock(), first_wait_s
+    while True:
+        seen = len(store.read(RAW_OBSERVATIONS, hour, hour))
+        elapsed = clock() - t0
+        if seen >= expected:
+            return round(elapsed, 1), False
+        if elapsed >= timeout_s:
+            return None, True
+        sleep(min(wait, max(0.0, timeout_s - elapsed)))
+        wait = min(wait * 2, 60.0)
+
+
+def log_row(report: RunReport, started_at, finished_at, range_start, range_end) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "run_id": report.run_id,
+                "run_hour": report.run_hour,
+                "mode": report.mode,
+                "range_start": range_start,
+                "range_end": range_end,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                # Categories only: raw status text can quote request details
+                "source_status": json.dumps(
+                    {k: status_category(v) for k, v in sorted(report.source_status.items())}
+                ),
+                "rows_raw": report.rows_raw,
+                "rows_features": report.rows_features,
+                "rows_targets": report.rows_targets,
+                "window_missing_hours": report.window_missing_hours,
+                "window_delayed_hours": report.window_delayed_hours,
+                "visibility_latency_s": (
+                    float("nan")
+                    if report.visibility_latency_s is None
+                    else report.visibility_latency_s
+                ),
+                "visibility_timed_out": report.visibility_timed_out,
+                "status": report.status,
+            }
+        ]
+    )
+
+
+def run_hourly(
+    settings: Settings,
+    store: FeatureStore,
+    now: pd.Timestamp | None = None,
+    *,
+    collect: Callable[[Settings, pd.Timestamp], Collection] = collect_live,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> RunReport:
+    started_at = pd.Timestamp.now(tz="UTC")
+    hour = (now if now is not None else started_at).floor("h")
+    report = RunReport(run_id=f"hourly-{hour:%Y%m%dT%H00Z}", run_hour=hour, mode="hourly")
+
+    # 1. Collect and store this hour's raw rows
+    collection = collect(settings, hour)
+    report.source_status = dict(collection.status)
+    raw_now, report.nulled_values = core.raw_rows(collection, report.run_id, started_at)
+    if report.nulled_values:
+        log.warning("out-of-range raw values set to missing: %s", report.nulled_values)
+    report.rows_raw = store.insert(RAW_OBSERVATIONS, raw_now) if not raw_now.empty else 0
+    if raw_now.empty:
+        report.status = "no_data"
+        report.notes.append("no source returned data for this hour")
+    elif not all(core.status_ok(s) for s in report.source_status.values()):
+        report.status = "partial"
+
+    # 2. Window: readable history plus this run's rows
+    read_start = hour - pd.Timedelta(READ_HOURS, unit="h")
+    history = store.read(RAW_OBSERVATIONS, read_start, hour - core.HOUR)
+    window_raw = core.merge_raw(history, raw_now)
+    present = set(pd.to_datetime(window_raw[TS], utc=True)) if not window_raw.empty else set()
+
+    # 3. Delayed vs missing
+    all_hours = core.hours(read_start, hour)
+    absent = {h for h in all_hours if h not in present}
+    logs = store.read(INGESTION_LOG, read_start, hour)
+    delayed, _missing = classify_absent(absent, logs, hour)
+    # This run's rows are in memory, so the run hour can't be delayed. If no source
+    # stamped it (providers report their own measurement time), it is just missing.
+    delayed.discard(hour)
+
+    # 4. Features and labels
+    built = core.build(window_raw, read_start, hour)
+    quality = core.window_quality(all_hours, present, delayed)
+    features = core.feature_rows(built, quality, "hourly", started_at)
+
+    emit = {hour}
+    recent = store.read(WEATHER_FEATURES, hour - pd.Timedelta(REPAIR_HOURS, unit="h"), hour)
+    if not recent.empty:
+        stale = recent[~recent["window_complete"].astype(bool)][TS]
+        fixed = features[features[TS].isin(stale) & features["window_complete"]][TS]
+        if len(fixed):
+            report.notes.append(f"repaired {len(fixed)} feature rows now complete")
+        emit |= set(fixed)
+    out_features = features[features[TS].isin(emit)]
+    this_hour = out_features[out_features[TS] == hour].iloc[0]
+    report.window_missing_hours = int(this_hour["window_missing_hours"])
+    report.window_delayed_hours = int(this_hour["window_delayed_hours"])
+    if not bool(this_hour["window_complete"]):
+        report.status = "incomplete_window" if report.status == "ok" else report.status
+        report.notes.append(
+            f"{report.window_delayed_hours} delayed hours in window; row marked incomplete"
+        )
+    report.rows_features = store.insert(WEATHER_FEATURES, out_features)
+
+    targets = core.target_rows(built, started_at)
+    lo, hi = hour - 2 * core.HORIZON, hour - core.HORIZON
+    targets = targets[(targets[TS] >= lo) & (targets[TS] <= hi)]
+    # Only labels whose hour was actually observed (and is readable): never a label
+    # produced purely by imputation across a gap, nor one from a delayed hour.
+    targets = targets[targets["target_ts"].isin(present)]
+    if not targets.empty:
+        report.rows_targets = store.insert(WEATHER_TARGETS, targets)
+    store.ensure_feature_view(WEATHER_FV)
+
+    # 5. Write-to-read visibility of this run's raw rows
+    report.visibility_latency_s, report.visibility_timed_out = wait_until_visible(
+        store,
+        hour,
+        report.rows_raw,
+        settings.visibility_timeout_seconds,
+        sleep=sleep,
+        clock=clock,
+    )
+    if report.visibility_timed_out:
+        report.notes.append(
+            f"raw rows not readable within {settings.visibility_timeout_seconds}s "
+            "(later runs treat this hour as delayed, not missing)"
+        )
+
+    # 6. Run log. range_* = the hours this run's raw rows are stamped with, so later
+    # runs can tell "written but not yet readable" from "never written".
+    finished_at = pd.Timestamp.now(tz="UTC")
+    if raw_now.empty:
+        first = last = hour
+    else:
+        stamped = pd.to_datetime(raw_now[TS], utc=True)
+        first, last = stamped.min(), stamped.max()
+    store.insert(INGESTION_LOG, log_row(report, started_at, finished_at, first, last))
+    return report

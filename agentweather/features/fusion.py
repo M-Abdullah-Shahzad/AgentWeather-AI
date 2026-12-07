@@ -34,6 +34,11 @@ def _normalise(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def normalise_source(df: pd.DataFrame) -> pd.DataFrame:
+    """One source's rows as one row per UTC hour (the form stored in raw_observations)."""
+    return _normalise(df).reset_index()
+
+
 def fuse(sources: list[pd.DataFrame]) -> pd.DataFrame:
     """Combine sources in priority order (highest first)."""
     frames = [_normalise(s) for s in sources if s is not None and not s.empty]

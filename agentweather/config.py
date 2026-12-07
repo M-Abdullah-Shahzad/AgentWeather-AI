@@ -37,6 +37,9 @@ class Settings(BaseSettings):
 
     hopsworks_api_key: SecretStr = SecretStr("")
     hopsworks_project: str = ""
+    hopsworks_host: str = ""  # blank = Hopsworks Serverless (the client's default host)
+    # How long an hourly run waits to see its own raw rows readable in Hopsworks.
+    visibility_timeout_seconds: int = 300
 
     groq_api_key: SecretStr = SecretStr("")
     llm_model: str = "llama-3.3-70b-versatile"

@@ -22,5 +22,16 @@ AQI_COLS = ["aqi_calc", "aqi_aqicn", "aqi"]
 
 OBSERVATION_COLS = WEATHER_COLS + POLLUTANT_COLS + AQI_COLS
 
+# Bookkeeping stored with each feature row (Feature Store); never model inputs.
+# window_*: how complete the 7-day raw window was when the row was computed.
+QUALITY_COLS = [
+    "window_hours",
+    "window_missing_hours",
+    "window_delayed_hours",
+    "window_complete",
+    "run_mode",
+    "computed_at",
+]
+
 # A rain hour is one with at least this much precipitation
 RAIN_THRESHOLD_MM = 0.1
