@@ -1,0 +1,10 @@
+# Lightweight set for CI lint + unit tests (heavy ML/infra libs are mocked or not imported by tests)
+numpy>=2.1
+pandas>=2.2,<3  # hopsworks requires pandas<3
+requests>=2.32
+tenacity>=9.0
+pydantic>=2.9
+pydantic-settings>=2.5
+pytest>=8.3
+pytest-cov>=5.0
+ruff>=0.7
