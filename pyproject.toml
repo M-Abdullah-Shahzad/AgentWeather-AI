@@ -25,3 +25,7 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 testpaths = ["tests"]
 addopts = "-q"
 pythonpath = ["."]
+# NumPy 2.5 deprecates the generic timedelta unit, which pandas 2.x hits when building
+# pd.Timedelta from keywords or strings (e.g. Timedelta(hours=1)). Use explicit units
+# (pd.Timedelta(1, unit="h")); this turns any regression into a test failure on CI.
+filterwarnings = ["error:The 'generic' unit for NumPy timedelta:DeprecationWarning"]

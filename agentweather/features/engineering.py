@@ -86,7 +86,7 @@ def assert_hourly_contiguous(df: pd.DataFrame) -> None:
         raise ValueError(f"{int(ts.duplicated().sum())} duplicate timestamps; one row per hour")
     if len(ts) > 1:
         steps = ts.sort_values().diff().dropna()
-        if (steps != pd.Timedelta(hours=1)).any():
+        if (steps != pd.Timedelta(1, unit="h")).any():
             raise ValueError("timestamps are not a contiguous hourly series; run impute() first")
 
 
