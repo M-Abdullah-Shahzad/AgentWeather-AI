@@ -78,8 +78,21 @@ def add_targets(df: pd.DataFrame, horizon: int = FORECAST_HORIZON_HOURS) -> pd.D
     return df
 
 
+def assert_hourly_contiguous(df: pd.DataFrame) -> None:
+    """Lags, rolling windows and the 24-row target shift all count rows, so they are
+    only correct when there is exactly one row per hour with no missing hours."""
+    ts = pd.to_datetime(df[TS], utc=True)
+    if ts.duplicated().any():
+        raise ValueError(f"{int(ts.duplicated().sum())} duplicate timestamps; one row per hour")
+    if len(ts) > 1:
+        steps = ts.sort_values().diff().dropna()
+        if (steps != pd.Timedelta(hours=1)).any():
+            raise ValueError("timestamps are not a contiguous hourly series; run impute() first")
+
+
 def build_features(imputed: pd.DataFrame) -> pd.DataFrame:
     """Turn an imputed, contiguous hourly frame into model features and targets."""
+    assert_hourly_contiguous(imputed)
     df = imputed.sort_values(TS).reset_index(drop=True).copy()
     df["aqi_calc"] = aqi_series(df)  # recompute after pollutant imputation
     df["aqi"] = df["aqi_calc"]
@@ -90,8 +103,11 @@ def build_features(imputed: pd.DataFrame) -> pd.DataFrame:
 
 
 def feature_columns(df: pd.DataFrame) -> list[str]:
-    """Columns usable as model inputs (everything except keys, targets and bookkeeping)."""
-    exclude = {TS, "imputed_flags", "aqi_aqicn"}
+    """Columns usable as model inputs (everything except keys, targets and bookkeeping).
+
+    `aqi_aqicn` has no history; raw `wind_dir_deg` is replaced by its sin/cos
+    (359° and 1° are neighbours); `aqi_calc` duplicates `aqi`."""
+    exclude = {TS, "imputed_flags", "aqi_aqicn", "wind_dir_deg", "aqi_calc"}
     return [
         c
         for c in df.columns

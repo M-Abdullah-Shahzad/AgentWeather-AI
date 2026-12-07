@@ -11,6 +11,7 @@ Rules
   separate feature, `aqi_aqicn`, because AQICN offers no history.
 """
 
+import numpy as np
 import pandas as pd
 
 from agentweather.features.aqi import aqi_series
@@ -18,9 +19,19 @@ from agentweather.features.schema import OBSERVATION_COLS, TS
 
 
 def _normalise(df: pd.DataFrame) -> pd.DataFrame:
+    """Floor to the hour and average duplicates within one source.
+    Wind direction is averaged as a vector (350° and 10° → 0°, not 180°)."""
     df = df.copy()
     df[TS] = pd.to_datetime(df[TS], utc=True).dt.floor("h")
-    return df.groupby(TS).mean(numeric_only=True)
+    has_dir = "wind_dir_deg" in df.columns
+    if has_dir:
+        rad = np.deg2rad(df["wind_dir_deg"])
+        df["_dir_sin"], df["_dir_cos"] = np.sin(rad), np.cos(rad)
+    out = df.groupby(TS).mean(numeric_only=True)
+    if has_dir:
+        out["wind_dir_deg"] = (np.rad2deg(np.arctan2(out["_dir_sin"], out["_dir_cos"])) + 360) % 360
+        out = out.drop(columns=["_dir_sin", "_dir_cos"])
+    return out
 
 
 def fuse(sources: list[pd.DataFrame]) -> pd.DataFrame:

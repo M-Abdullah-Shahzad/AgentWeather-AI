@@ -87,8 +87,12 @@ def _patch_live(monkeypatch, *, uv=5.0, aqicn_fails=False):
         collect.openweather, "fetch_current_weather", lambda *a: _frame(temperature_c=20.0)
     )
     monkeypatch.setattr(collect.openweather, "fetch_air_pollution", lambda *a: _frame(pm2_5=9.0))
-    monkeypatch.setattr(collect.openweather, "fetch_uv_onecall", lambda *a: uv)
-    monkeypatch.setattr(collect.openmeteo, "fetch_current_uv", lambda *a: 3.0)
+    monkeypatch.setattr(
+        collect.openweather,
+        "fetch_uv_onecall",
+        lambda *a: None if uv is None else _frame(uv_index=uv),
+    )
+    monkeypatch.setattr(collect.openmeteo, "fetch_current_uv", lambda *a: _frame(uv_index=3.0))
 
     def aqicn_feed(*a):
         if aqicn_fails:
@@ -143,7 +147,105 @@ def test_collect_history_priority_order(monkeypatch):
     monkeypatch.setattr(
         collect.openmeteo, "fetch_air_quality_history", lambda *a: _frame(pm2_5=99.0, uv_index=2)
     )
-    c = collect.collect_history(_settings(), date(2026, 1, 1), date(2026, 1, 2))
+    c = collect.collect_history(
+        _settings(), date(2026, 1, 1), date(2026, 1, 2), now=pd.Timestamp("2026-02-01", tz="UTC")
+    )
     assert list(c.status) == ["openmeteo_weather", "owm_air_history", "openmeteo_air"]
     # OpenWeather pollution history comes before Open-Meteo, so it wins in fusion
     assert c.frames[1]["pm2_5"].iloc[0] == 10.0
+
+
+# ---------- regressions from the M1 review ----------
+
+SECRET = "SUPERSECRET123"
+
+
+def test_redact_masks_credential_params():
+    text = f"/data/2.5/weather?lat=1&appid={SECRET}&units=metric /feed/?token={SECRET}"
+    out = http.redact(text)
+    assert SECRET not in out
+    assert "appid=***" in out and "token=***" in out and "units=metric" in out
+
+
+def test_network_error_does_not_leak_key(monkeypatch):
+    """Regression (#1): requests puts the full URL (with appid=...) in its errors."""
+
+    def boom(url, params, timeout):
+        raise requests.ConnectionError(f"Max retries exceeded with url: /x?appid={params['appid']}")
+
+    monkeypatch.setattr(requests, "get", boom)
+    with pytest.raises(ApiError) as info:
+        http.get_json("https://api.example/x", {"appid": SECRET})
+    assert SECRET not in str(info.value)
+    assert info.value.__cause__ is None  # original (unredacted) exception not chained
+
+
+def test_http_error_body_does_not_leak_key(monkeypatch):
+    monkeypatch.setattr(requests, "get", lambda *a, **k: _Resp(401, f"bad token={SECRET}"))
+    with pytest.raises(ApiError) as info:
+        http.get_json("u", {})
+    assert SECRET not in str(info.value)
+
+
+def test_invalid_json_raises_api_error(monkeypatch):
+    class _Bad(_Resp):
+        def json(self):
+            raise ValueError("no json")
+
+    monkeypatch.setattr(requests, "get", lambda *a, **k: _Bad(200))
+    with pytest.raises(ApiError, match="invalid JSON"):
+        http.get_json("u", {})
+
+
+def test_source_status_and_logs_are_redacted(monkeypatch, caplog):
+    _patch_live(monkeypatch)
+
+    def leaky(*a):
+        raise RuntimeError(f"GET /feed/?token={SECRET} failed")
+
+    monkeypatch.setattr(collect.aqicn, "fetch_feed", leaky)
+    c = collect.collect_live(_settings())
+    assert SECRET not in c.status["aqicn"]
+    assert SECRET not in caplog.text
+
+
+def test_secrets_hidden_in_settings_repr():
+    s = _settings(openweather_api_key=SECRET)
+    assert SECRET not in repr(s) and SECRET not in str(s)
+    assert s.openweather_api_key.get_secret_value() == SECRET
+
+
+def test_blank_env_values_count_as_unset(tmp_path, monkeypatch):
+    """Regression (#7): `CITY_LAT=` in .env used to raise a ValidationError."""
+    env = tmp_path / ".env"
+    env.write_text("\n".join(["CITY_LAT=", "CITY_LON=", "OPENWEATHER_API_KEY="]), encoding="utf-8")
+    for var in ("CITY_LAT", "CITY_LON", "OPENWEATHER_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    s = Settings(_env_file=env)
+    assert s.city_lat is None and s.city_lon is None
+    assert not s.openweather_api_key.get_secret_value()
+    with pytest.raises(ValueError, match="CITY_LAT"):
+        collect.collect_live(s)
+
+
+def test_history_drops_rows_after_cutoff(monkeypatch):
+    """Regression (#3): Open-Meteo returns provisional/future hours for recent days."""
+    now = pd.Timestamp("2026-12-07 16:00", tz="UTC")
+    hours = pd.date_range("2026-11-25", "2026-12-07 23:00", freq="h", tz="UTC")
+    weather = pd.DataFrame({"ts": hours, "temperature_c": 1.0})
+    monkeypatch.setattr(collect.openmeteo, "fetch_weather_history", lambda *a: weather)
+    monkeypatch.setattr(collect.openmeteo, "fetch_air_quality_history", lambda *a: pd.DataFrame())
+    c = collect.collect_history(
+        _settings(openweather_api_key=""), date(2026, 11, 25), date(2026, 12, 7), now=now
+    )
+    kept = c.frames[0]["ts"]
+    assert kept.max() == now - collect.HISTORY_SAFE_LAG
+    assert (kept <= now).all()
+
+
+def test_live_drops_future_rows(monkeypatch):
+    _patch_live(monkeypatch)
+    future = _frame(aqi_aqicn=55.0).assign(ts=pd.Timestamp("2030-01-01", tz="UTC"))
+    monkeypatch.setattr(collect.aqicn, "fetch_feed", lambda *a: future)
+    c = collect.collect_live(_settings())
+    assert c.status["aqicn"] == "empty"

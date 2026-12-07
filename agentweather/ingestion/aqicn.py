@@ -15,8 +15,22 @@ def parse_feed(payload: dict) -> pd.DataFrame:
     aqi = data.get("aqi")
     # AQICN reports "-" when the station has no current reading
     aqi = float(aqi) if isinstance(aqi, int | float) else None
-    ts = pd.Timestamp(data["time"]["v"], unit="s", tz="UTC").floor("h")
-    return pd.DataFrame([{TS: ts, "aqi_aqicn": aqi}])
+    return pd.DataFrame([{TS: parse_time(data["time"]), "aqi_aqicn": aqi}])
+
+
+def parse_time(t: dict) -> pd.Timestamp:
+    """Station time → UTC hour.
+
+    AQICN's `time.v` is the station's *local* wall-clock time written as an
+    epoch, not a real UTC epoch, so it must not be read as UTC. `time.iso`
+    carries the offset explicitly; `v` minus `tz` is the fallback.
+    """
+    if t.get("iso"):
+        return pd.Timestamp(t["iso"]).tz_convert("UTC").floor("h")
+    sign = -1 if t["tz"].startswith("-") else 1
+    hh, mm = t["tz"].lstrip("+-").split(":")
+    offset = pd.Timedelta(hours=int(hh), minutes=int(mm)) * sign
+    return (pd.Timestamp(t["v"], unit="s", tz="UTC") - offset).floor("h")
 
 
 def fetch_feed(lat: float, lon: float, token: str) -> pd.DataFrame:
