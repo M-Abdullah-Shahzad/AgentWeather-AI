@@ -6,7 +6,7 @@ raw rows (per source, per hour) → fuse (fixed source priority) → impute → 
 Backfill and the hourly run differ only in which hours they pass in and which rows
 they keep. Because imputation and feature engineering are causal and the hourly
 window (WINDOW_HOURS) covers every lookback, both produce identical features for
-the same hour (see tests/test_pipeline_parity.py).
+the same hour (see tests/test_pipelines.py).
 """
 
 from datetime import date, timedelta
@@ -23,7 +23,7 @@ from agentweather.feature_store.schemas import (
 )
 from agentweather.features.engineering import build_features
 from agentweather.features.fusion import fuse, normalise_source
-from agentweather.features.imputation import impute
+from agentweather.features.imputation import IMPUTE_COLS, impute
 from agentweather.features.schema import POLLUTANT_COLS, QUALITY_COLS, TS, WEATHER_COLS
 from agentweather.ingestion.collect import Collection
 
@@ -32,6 +32,11 @@ from agentweather.ingestion.collect import Collection
 WINDOW_HOURS = 168
 HOUR = pd.Timedelta(1, unit="h")
 HORIZON = pd.Timedelta(FORECAST_HORIZON_HOURS, unit="h")
+# The hourly run at hour H writes the feature row for H - 1: the newest hour whose
+# observations are complete. Providers stamp readings with their own measurement
+# time, so at H the current hour is often not observed yet, while backfill rows
+# always have it; writing H - 1 keeps live rows built from the same kind of data.
+FEATURE_LAG = HOUR
 
 # Highest priority first. Live and historical sources never disagree on order, so a
 # window mixing backfilled and live hours fuses exactly as each would on its own.
@@ -144,14 +149,39 @@ def feature_rows(
     return out[WEATHER_FEATURES.column_names]
 
 
+def _bits(columns: list[str]) -> int:
+    return sum(1 << IMPUTE_COLS.index(c) for c in columns)
+
+
+# Observed columns each label is computed from. A label is blanked when any of them
+# was imputed at the label hour: an imputed label (e.g. a carried-forward value) would
+# equal the lag features and reward persistence.
+TARGET_INPUT_BITS = {
+    "target_aqi": _bits(POLLUTANT_COLS),
+    "target_temperature_c": _bits(["temperature_c"]),
+    "target_precip_mm": _bits(["precip_mm"]),
+    "target_rain_probability": _bits(["precip_mm"]),
+    "target_humidity_pct": _bits(["humidity_pct"]),
+    "target_uv_index": _bits(["uv_index"]),
+    "target_wind_speed_ms": _bits(["wind_speed_ms"]),
+    "target_wind_dir_sin": _bits(["wind_dir_deg"]),
+    "target_wind_dir_cos": _bits(["wind_dir_deg"]),
+}
+assert set(TARGET_INPUT_BITS) == set(TARGET_COLS)
+
+
 def target_rows(built: pd.DataFrame, computed_at: pd.Timestamp) -> pd.DataFrame:
-    """Rows whose label hour (ts + 24 h) is inside `built`."""
+    """Rows whose label hour (ts + 24 h) is inside `built`. Each label is kept only
+    if every observation it depends on was actually observed at the label hour."""
     built = built.sort_values(TS).reset_index(drop=True)
     out = built[[TS, *TARGET_COLS]].copy()
     out["target_ts"] = out[TS] + HORIZON
     out["target_imputed_flags"] = built["imputed_flags"].shift(-FORECAST_HORIZON_HOURS)
     out = out[out["target_ts"] <= built[TS].max()].copy()
-    out["target_imputed_flags"] = out["target_imputed_flags"].astype("int64")
+    flags = out["target_imputed_flags"].astype("int64")
+    out["target_imputed_flags"] = flags
+    for col, bits in TARGET_INPUT_BITS.items():
+        out.loc[(flags & bits) != 0, col] = float("nan")
     out["computed_at"] = computed_at
     return out[WEATHER_TARGETS.column_names]
 

@@ -1,17 +1,19 @@
 """Hourly ingestion: collect the current hour, store it, and write features and labels.
 
-For run hour H:
+For run hour H (feature hour F = H - 1, the newest hour whose observations are in):
 1. Collect live sources; write their rows to `raw_observations` (upsert).
-2. Read readable raw rows for the window [H - 191 h, H - 1 h] and add this run's rows.
+2. Read readable raw rows for [H - 192 h, H - 1 h] and add this run's rows.
 3. Classify every absent hour as delayed or missing (see quality.py).
 4. Build features with the shared transformation (core.build) and write:
-   * the feature row for H, plus repairs: rows of the last 24 h that were written
-     with an incomplete window and can now be computed completely;
-   * label rows for t in [H - 48 h, H - 24 h] whose label hour is readable.
+   * the feature row for F, plus repairs among the 24 h before F: rows written with
+     an incomplete window that are now complete, and rows that are missing entirely
+     (e.g. an interrupted run) once no readable log says they were written;
+   * label rows for t in [H - 48 h, H - 24 h] whose label hour was observed.
 5. Measure how long this run's raw rows take to become readable.
 6. Write one `ingestion_log` row (source status, counts, quality, latency).
 
 Every write is an upsert on the primary key, so a retried run never duplicates rows.
+A run that fails part-way leaves no log row; the next runs repair what it missed.
 """
 
 import json
@@ -40,7 +42,7 @@ log = logging.getLogger(__name__)
 
 REPAIR_HOURS = 24
 # Extra history so every repaired row's own 7-day window is in memory
-READ_HOURS = core.WINDOW_HOURS + REPAIR_HOURS
+READ_HOURS = core.WINDOW_HOURS + REPAIR_HOURS + 1
 
 
 def status_category(status: str) -> str:
@@ -67,23 +69,25 @@ class RunReport:
 
 def wait_until_visible(
     store: FeatureStore,
-    hour: pd.Timestamp,
-    expected: int,
+    written: pd.DataFrame,
     timeout_s: float,
     *,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     first_wait_s: float = 5.0,
 ) -> tuple[float | None, bool]:
-    """Poll until `expected` raw rows for `hour` are readable.
+    """Poll until every (source, ts) row in `written` is readable.
     Returns (latency in seconds or None, timed_out)."""
-    if expected == 0 or timeout_s <= 0:
+    if written.empty or timeout_s <= 0:
         return None, False
+    stamps = pd.to_datetime(written[TS], utc=True)
+    keys = set(zip(written["source"], stamps, strict=True))
     t0, wait = clock(), first_wait_s
     while True:
-        seen = len(store.read(RAW_OBSERVATIONS, hour, hour))
+        back = store.read(RAW_OBSERVATIONS, stamps.min(), stamps.max())
+        seen = set(zip(back["source"], pd.to_datetime(back[TS], utc=True), strict=True))
         elapsed = clock() - t0
-        if seen >= expected:
+        if keys <= seen:
             return round(elapsed, 1), False
         if elapsed >= timeout_s:
             return None, True
@@ -123,6 +127,14 @@ def log_row(report: RunReport, started_at, finished_at, range_start, range_end) 
     )
 
 
+def _written_feature_hours(logs: pd.DataFrame) -> set:
+    """Feature hours that readable hourly log rows say were written."""
+    if logs is None or logs.empty:
+        return set()
+    done = logs[(logs["mode"] == "hourly") & (logs["rows_features"].fillna(0) > 0)]
+    return set(pd.to_datetime(done["run_hour"], utc=True) - core.FEATURE_LAG)
+
+
 def run_hourly(
     settings: Settings,
     store: FeatureStore,
@@ -134,6 +146,8 @@ def run_hourly(
 ) -> RunReport:
     started_at = pd.Timestamp.now(tz="UTC")
     hour = (now if now is not None else started_at).floor("h")
+    feature_hour = hour - core.FEATURE_LAG
+    grace = pd.Timedelta(settings.delay_grace_hours, unit="h")
     report = RunReport(run_id=f"hourly-{hour:%Y%m%dT%H00Z}", run_hour=hour, mode="hourly")
 
     # 1. Collect and store this hour's raw rows
@@ -159,29 +173,43 @@ def run_hourly(
     all_hours = core.hours(read_start, hour)
     absent = {h for h in all_hours if h not in present}
     logs = store.read(INGESTION_LOG, read_start, hour)
-    delayed, _missing = classify_absent(absent, logs, hour)
+    delayed, _missing = classify_absent(absent, logs, hour, grace)
     # This run's rows are in memory, so the run hour can't be delayed. If no source
     # stamped it (providers report their own measurement time), it is just missing.
     delayed.discard(hour)
 
-    # 4. Features and labels
+    # 4. Features (row F plus repairs) and labels
     built = core.build(window_raw, read_start, hour)
     quality = core.window_quality(all_hours, present, delayed)
     features = core.feature_rows(built, quality, "hourly", started_at)
 
-    emit = {hour}
-    recent = store.read(WEATHER_FEATURES, hour - pd.Timedelta(REPAIR_HOURS, unit="h"), hour)
-    if not recent.empty:
-        stale = recent[~recent["window_complete"].astype(bool)][TS]
-        fixed = features[features[TS].isin(stale) & features["window_complete"]][TS]
-        if len(fixed):
-            report.notes.append(f"repaired {len(fixed)} feature rows now complete")
-        emit |= set(fixed)
+    emit = {feature_hour}
+    repair_from = feature_hour - pd.Timedelta(REPAIR_HOURS, unit="h")
+    recent = store.read(WEATHER_FEATURES, repair_from, feature_hour - core.HOUR)
+    have = set(pd.to_datetime(recent[TS], utc=True)) if not recent.empty else set()
+    stale = set(recent[~recent["window_complete"].astype(bool)][TS]) if have else set()
+    complete_now = set(features[features["window_complete"]][TS])
+    fixed = stale & complete_now
+    # Rows no run wrote (interrupted runs): the hour has raw data, it is old enough that
+    # a readable log would show the row was written, and none does. Rows that may only
+    # be delayed, and hours with no data at all (the backfill/live gap, which the
+    # backfill fills), are left alone.
+    written = _written_feature_hours(logs)
+    lost = {
+        h
+        for h in core.hours(repair_from, feature_hour - core.HOUR)
+        if h in present and h not in have and h not in written and h <= hour - grace
+    }
+    if fixed:
+        report.notes.append(f"repaired {len(fixed)} feature rows now complete")
+    if lost:
+        report.notes.append(f"rewrote {len(lost)} feature rows no earlier run wrote")
+    emit |= fixed | lost
     out_features = features[features[TS].isin(emit)]
-    this_hour = out_features[out_features[TS] == hour].iloc[0]
-    report.window_missing_hours = int(this_hour["window_missing_hours"])
-    report.window_delayed_hours = int(this_hour["window_delayed_hours"])
-    if not bool(this_hour["window_complete"]):
+    this_row = out_features[out_features[TS] == feature_hour].iloc[0]
+    report.window_missing_hours = int(this_row["window_missing_hours"])
+    report.window_delayed_hours = int(this_row["window_delayed_hours"])
+    if not bool(this_row["window_complete"]):
         report.status = "incomplete_window" if report.status == "ok" else report.status
         report.notes.append(
             f"{report.window_delayed_hours} delayed hours in window; row marked incomplete"
@@ -198,19 +226,14 @@ def run_hourly(
         report.rows_targets = store.insert(WEATHER_TARGETS, targets)
     store.ensure_feature_view(WEATHER_FV)
 
-    # 5. Write-to-read visibility of this run's raw rows
+    # 5. Write-to-read visibility of this run's raw rows (their exact keys)
     report.visibility_latency_s, report.visibility_timed_out = wait_until_visible(
-        store,
-        hour,
-        report.rows_raw,
-        settings.visibility_timeout_seconds,
-        sleep=sleep,
-        clock=clock,
+        store, raw_now, settings.visibility_timeout_seconds, sleep=sleep, clock=clock
     )
     if report.visibility_timed_out:
         report.notes.append(
             f"raw rows not readable within {settings.visibility_timeout_seconds}s "
-            "(later runs treat this hour as delayed, not missing)"
+            "(later runs treat these hours as delayed, not missing)"
         )
 
     # 6. Run log. range_* = the hours this run's raw rows are stamped with, so later

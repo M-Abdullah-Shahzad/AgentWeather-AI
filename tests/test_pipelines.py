@@ -20,7 +20,7 @@ from agentweather.feature_store.schemas import (
     WEATHER_FV,
     WEATHER_TARGETS,
 )
-from agentweather.feature_store.store import MemoryStore
+from agentweather.feature_store.store import MemoryStore, StoreReadError
 from agentweather.features.schema import QUALITY_COLS, TS
 from agentweather.ingestion.collect import Collection, history_cutoff
 from agentweather.pipelines import core
@@ -82,33 +82,55 @@ def test_same_hour_twice_gives_one_row_per_group():
     counts = {name: len(df) for name, df in store.tables.items()}
     run_hourly(settings(), store, now=H0, collect=live())
     assert {name: len(df) for name, df in store.tables.items()} == counts
-    assert len(store.read(WEATHER_FEATURES, H0, H0)) == 1
+    assert len(store.read(WEATHER_FEATURES, H0 - HOUR, H0 - HOUR)) == 1  # feature hour H-1
     assert len(store.read(INGESTION_LOG)) == 1
 
 
-def test_repeated_backfill_creates_no_duplicates():
+def test_repeated_backfill_creates_no_duplicates_and_same_values():
     store = MemoryStore()
     first = backfill_to(store)
     counts = {name: len(df) for name, df in store.tables.items() if name != INGESTION_LOG.name}
+    before = {spec.name: store.read(spec) for spec in (WEATHER_FEATURES, WEATHER_TARGETS)}
     second = backfill_to(store)
     assert {n: len(df) for n, df in store.tables.items() if n != INGESTION_LOG.name} == counts
-    assert first.rows_features > 0 and second.rows_features == 0 and second.rows_targets == 0
+    # Backfilled rows are recomputed (that is how failed chunks get repaired) and
+    # come out identical.
+    assert first.rows_features == second.rows_features > 0
     for spec in (RAW_OBSERVATIONS, WEATHER_FEATURES, WEATHER_TARGETS):
         df = store.read(spec)
         assert not df.duplicated(list(spec.primary_key)).any()
+        if spec.name in before:
+            pd.testing.assert_frame_equal(
+                df.drop(columns="computed_at"), before[spec.name].drop(columns="computed_at")
+            )
 
 
 # --- 4. historical and live features are identical ----------------------------------
 
 
+def stamped_previous_hour():
+    """Providers that stamp a reading with its measurement hour: at run hour H the
+    newest observation is for H - 1."""
+    return lambda settings_, hour: collection([hour - HOUR])
+
+
 @pytest.mark.parametrize("gaps", [(), (H0 - 30 * HOUR, *[H0 - h * HOUR for h in range(40, 50)])])
-def test_backfill_and_hourly_features_are_identical(gaps):
+@pytest.mark.parametrize("stamp", ["run_hour", "previous_hour"])
+def test_backfill_and_hourly_features_are_identical(gaps, stamp):
     backfilled = MemoryStore()
     backfill_to(backfilled, skip=gaps)
 
+    # The run at H0 + 1 serves the row for H0, whichever hour providers stamp.
     live_store = MemoryStore()
-    seed(live_store, hours_back(20 * 24, H0 - HOUR), skip=gaps)
-    run_hourly(settings(), live_store, now=H0, collect=live())
+    if stamp == "run_hour":
+        seed(live_store, hours_back(20 * 24, H0), skip=gaps)  # earlier runs wrote ..H0
+        collect = live()
+    else:
+        seed(live_store, hours_back(20 * 24, H0 - HOUR), skip=gaps)
+        collect = stamped_previous_hour()  # this run brings H0 itself
+    s = settings(visibility_timeout_seconds=30)
+    report = run_hourly(s, live_store, now=H0 + HOUR, collect=collect, sleep=lambda x: None)
+    assert report.visibility_timed_out is False  # the exact keys written are found
 
     a = row_at(backfilled, WEATHER_FEATURES, H0)
     b = row_at(live_store, WEATHER_FEATURES, H0)
@@ -220,12 +242,14 @@ def _failing(settings_, hour):
 def test_outage_still_writes_a_feature_row_and_logs_status():
     store = MemoryStore()
     seed(store, hours_back(200, H0 - HOUR))
-    report = run_hourly(settings(), store, now=H0, collect=_failing)
+    run_hourly(settings(), store, now=H0, collect=_failing)  # H0 never observed
+    report = run_hourly(settings(), store, now=H0 + HOUR, collect=_failing)
     assert report.status == "no_data" and report.rows_raw == 0
     row = row_at(store, WEATHER_FEATURES, H0)
     assert not np.isnan(row["temperature_c"])  # carried forward from H0-1 (short gap)
     assert row["imputed_flags"] > 0
-    logged = row_at(store, INGESTION_LOG, H0)
+    assert row["window_complete"]  # a logged run found no data: missing, not delayed
+    logged = row_at(store, INGESTION_LOG, H0 + HOUR)
     assert json.loads(logged["source_status"]) == {"owm_air": "error", "owm_weather": "error"}
 
 
@@ -248,19 +272,19 @@ def test_delayed_hours_mark_row_incomplete_until_readable_then_repair():
     seed(store, hours_back(200, H0 - 2 * HOUR))
     run_hourly(settings(), store, now=H0 - HOUR, collect=live())
 
-    store.delayed = True  # Hopsworks lag: H0's own writes are not readable yet
+    store.delayed = True  # Hopsworks lag: the H0 run's writes are not readable yet
     run_hourly(settings(), store, now=H0, collect=live())
     store.delayed = False
-    # H0-1 is readable, H0 is not: the H0+1 run sees H0 as delayed (logged, not visible)
+    # The H0+1 run serves row H0, but raw H0 is written and not readable: delayed
     report = run_hourly(settings(), store, now=H0 + HOUR, collect=live())
     assert report.window_delayed_hours == 1
     assert report.status == "incomplete_window"
-    assert not row_at(store, WEATHER_FEATURES, H0 + HOUR)["window_complete"]
+    assert not row_at(store, WEATHER_FEATURES, H0)["window_complete"]
 
     store.make_visible()
     repair = run_hourly(settings(), store, now=H0 + 2 * HOUR, collect=live())
     assert any("repaired 1" in n for n in repair.notes)
-    assert row_at(store, WEATHER_FEATURES, H0 + HOUR)["window_complete"]
+    assert row_at(store, WEATHER_FEATURES, H0)["window_complete"]
 
 
 def test_genuinely_missing_hours_do_not_block_the_window():
@@ -268,9 +292,9 @@ def test_genuinely_missing_hours_do_not_block_the_window():
     old_gap = H0 - 30 * HOUR
     seed(store, hours_back(200, H0 - 2 * HOUR), skip=[old_gap])
     run_hourly(settings(), store, now=H0 - HOUR, collect=live())  # readable log at H0-1
-    report = run_hourly(settings(), store, now=H0, collect=live())
+    report = run_hourly(settings(), store, now=H0, collect=live())  # serves H0-1
     assert report.window_missing_hours == 1 and report.window_delayed_hours == 0
-    assert row_at(store, WEATHER_FEATURES, H0)["window_complete"]
+    assert row_at(store, WEATHER_FEATURES, H0 - HOUR)["window_complete"]
 
 
 def test_classify_absent_rules():
@@ -296,19 +320,29 @@ def test_classify_absent_rules():
 
 
 def test_visibility_latency_is_measured_and_times_out():
+    written, _ = core.raw_rows(collection([H0 - HOUR, H0]), "r", H0)
     store = MemoryStore()
-    seed(store, [H0])
+    store.insert(RAW_OBSERVATIONS, written)
     clock = iter(range(0, 1000, 10))
     latency, timed_out = wait_until_visible(
-        store, H0, 3, 60, sleep=lambda s: None, clock=lambda: next(clock)
+        store, written, 60, sleep=lambda s: None, clock=lambda: next(clock)
     )
     assert timed_out is False and latency == 10.0
 
-    pending = MemoryStore(delayed=True)
-    seed(pending, [H0])
+    # Polls the exact keys written: one readable hour out of two is not enough
+    partial = MemoryStore()
+    partial.insert(RAW_OBSERVATIONS, written[written[TS] == H0])
     clock = iter(range(0, 1000, 10))
     latency, timed_out = wait_until_visible(
-        pending, H0, 3, 60, sleep=lambda s: None, clock=lambda: next(clock)
+        partial, written, 60, sleep=lambda s: None, clock=lambda: next(clock)
+    )
+    assert timed_out is True and latency is None
+
+    pending = MemoryStore(delayed=True)
+    pending.insert(RAW_OBSERVATIONS, written)
+    clock = iter(range(0, 1000, 10))
+    latency, timed_out = wait_until_visible(
+        pending, written, 60, sleep=lambda s: None, clock=lambda: next(clock)
     )
     assert timed_out is True and latency is None
 
@@ -345,8 +379,8 @@ def test_backfill_closes_the_gap_without_touching_served_rows():
     seed(store, hours_back(10 * 24, H0 - 6 * DAY))  # backfilled history
     run_hourly(settings(), store, now=H0, collect=live())  # go-live: a 6-day gap before H0
     # The never-written hours just before go-live are within the log grace period,
-    # so the go-live row starts incomplete...
-    assert not row_at(store, WEATHER_FEATURES, H0)["window_complete"]
+    # so the go-live row (H0-1) starts incomplete...
+    assert not row_at(store, WEATHER_FEATURES, H0 - HOUR)["window_complete"]
     # ...and is repaired by a later hourly run once those hours count as missing.
     for i in range(1, 8):
         run_hourly(settings(), store, now=H0 + i * HOUR, collect=live())
@@ -404,6 +438,7 @@ def test_no_credentials_in_log_rows_or_cli_output(capsys):
     stored = store.read(INGESTION_LOG).to_json()
     assert "SECRET123" not in printed and "SECRET123" not in stored
     assert "source owm_weather: error" in printed
+    assert f"feature_hour={H0 - HOUR:%Y-%m-%dT%H:00Z}" in printed
 
 
 def test_no_labels_for_unobserved_hours():
@@ -418,3 +453,130 @@ def test_no_labels_for_unobserved_hours():
     run_hourly(settings(), live_store, now=H0, collect=live())
     written = live_store.read(WEATHER_TARGETS)["target_ts"]
     assert len(written) == 24 and H0 - 10 * HOUR not in set(written)  # label hours H0-24..H0
+
+
+# --- review regressions -------------------------------------------------------------------
+
+
+def test_labels_from_imputed_observations_are_blanked():
+    # The air source misses one hour while the weather source reports it, so the hour
+    # is "present" but its pollutants are imputed (carried forward). The AQI label for
+    # that hour must not be the imputed value; the other labels stay.
+    label_hour = H0 - 30 * HOUR
+    raw, _ = core.raw_rows(collection(hours_back(300, H0)), "r", H0)
+    raw = raw[~((raw["source"] == "owm_air") & (raw[TS] == label_hour))]
+    built = core.build(raw, H0 - 299 * HOUR, H0)
+    targets = core.target_rows(built, H0).set_index(TS)
+    row = targets.loc[label_hour - 24 * HOUR]
+    assert row["target_imputed_flags"] != 0
+    assert np.isnan(row["target_aqi"])
+    assert not np.isnan(row["target_temperature_c"])
+    assert targets.drop(index=label_hour - 24 * HOUR)["target_aqi"].notna().all()
+
+    # Training per target keeps the row for targets whose label is real
+    feats = core.feature_rows(
+        built, core.window_quality(built[TS], set(built[TS]), set()), "backfill", H0
+    )
+    train = training_frame(feats, targets.reset_index())
+    t = label_hour - 24 * HOUR
+    aqi_rows, _ = select_training_rows(train, labels=["target_aqi"])
+    temp_rows, _ = select_training_rows(train, labels=["target_temperature_c"])
+    assert t not in set(aqi_rows[TS]) and t in set(temp_rows[TS])
+
+
+def test_failed_backfill_chunk_is_incomplete_and_a_rerun_repairs_it():
+    bad_chunk_start = (H0 - 10 * DAY).date()
+
+    def flaky(fail):
+        good = history()
+
+        def fn(settings_, start, end, now=None):
+            c = good(settings_, start, end, now=now)
+            if fail and start == bad_chunk_start:
+                c = Collection()
+                c.add("owm_air", lambda: (_ for _ in ()).throw(RuntimeError("HTTP 503")))
+            return c
+
+        return fn
+
+    store = MemoryStore()
+    now = H0 + 5 * DAY + HOUR
+    start = (H0 - 20 * DAY).date()
+    first = run_backfill(
+        settings(), store, start, H0.date(), now=now, collect=flaky(True), chunk_days=5
+    )
+    assert first.status == "partial"
+    hit = H0 - 8 * DAY  # inside the failed chunk
+    assert not row_at(store, WEATHER_FEATURES, hit)["window_complete"]
+    assert store.read(WEATHER_TARGETS, hit - DAY, hit - DAY).empty  # label hour unavailable
+
+    second = run_backfill(
+        settings(), store, start, H0.date(), now=now, collect=flaky(False), chunk_days=5
+    )
+    assert second.status == "ok"
+    assert row_at(store, WEATHER_FEATURES, hit)["window_complete"]
+    clean = MemoryStore()
+    backfill_to(clean)
+    assert_rows_equal(row_at(store, WEATHER_FEATURES, hit), row_at(clean, WEATHER_FEATURES, hit))
+    assert_rows_equal(
+        row_at(store, WEATHER_TARGETS, hit - DAY),
+        row_at(clean, WEATHER_TARGETS, hit - DAY),
+        drop=["computed_at"],
+    )
+
+
+class CrashOnFeatures(MemoryStore):
+    """Raw rows are written, then the run dies before the feature row is written."""
+
+    crash = True
+
+    def insert(self, spec, df):
+        if self.crash and spec.name == WEATHER_FEATURES.name:
+            raise RuntimeError("runner killed")
+        return super().insert(spec, df)
+
+
+def test_interrupted_run_feature_row_is_written_by_a_later_run():
+    store = CrashOnFeatures()
+    store.crash = False
+    seed(store, hours_back(200, H0 - HOUR))
+    run_hourly(settings(), store, now=H0, collect=live())
+    store.crash = True
+    with pytest.raises(RuntimeError, match="runner killed"):
+        run_hourly(settings(), store, now=H0 + HOUR, collect=live())  # would serve H0
+    store.crash = False
+    assert store.read(WEATHER_FEATURES, H0, H0).empty
+
+    # Within the grace period the missing row may just be unreadable; past it, no
+    # readable log shows it written, so the next run writes it.
+    grace = settings().delay_grace_hours
+    for i in range(2, grace):
+        run_hourly(settings(), store, now=H0 + i * HOUR, collect=live())
+    assert store.read(WEATHER_FEATURES, H0, H0).empty
+    run_hourly(settings(), store, now=H0 + grace * HOUR, collect=live())
+    backfilled = MemoryStore()
+    backfill_to(backfilled)
+    assert_rows_equal(row_at(store, WEATHER_FEATURES, H0), row_at(backfilled, WEATHER_FEATURES, H0))
+
+
+class FailingReads(MemoryStore):
+    def read(self, spec, start=None, end=None):
+        if spec.name == RAW_OBSERVATIONS.name:
+            raise StoreReadError("reading raw_observations failed after 3 attempts")
+        return super().read(spec, start, end)
+
+
+def test_unreadable_store_aborts_the_run_without_writing_features():
+    store = FailingReads()
+    with pytest.raises(StoreReadError):
+        run_hourly(settings(), store, now=H0, collect=live())
+    assert WEATHER_FEATURES.name not in store.tables
+    assert INGESTION_LOG.name not in store.tables
+
+
+def test_grace_period_comes_from_settings():
+    absent = {H0 - 3 * HOUR}
+    empty_logs = pd.DataFrame()
+    assert classify_absent(absent, empty_logs, H0, pd.Timedelta(6, unit="h"))[0] == absent
+    assert classify_absent(absent, empty_logs, H0, pd.Timedelta(2, unit="h"))[1] == absent
+    assert settings(delay_grace_hours=2).delay_grace_hours == 2

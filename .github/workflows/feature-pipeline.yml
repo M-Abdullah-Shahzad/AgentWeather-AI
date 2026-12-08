@@ -38,10 +38,9 @@ jobs:
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       VISIBILITY_TIMEOUT_SECONDS: ${{ vars.VISIBILITY_TIMEOUT_SECONDS }}
-      # Credentials: repository secrets (masked in logs; never echoed)
-      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
-      OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
-      AQICN_API_TOKEN: ${{ secrets.AQICN_API_TOKEN }}
+      DELAY_GRACE_HOURS: ${{ vars.DELAY_GRACE_HOURS }}
+      # Credentials are repository secrets, set only on the steps that use them (not on
+      # the dependency install, which runs third-party package code). Masked in logs.
       # Manual choice, or `ingest` for the cron (passed via env, never interpolated)
       COMMAND: ${{ inputs.command || 'ingest' }}
     steps:
@@ -57,6 +56,8 @@ jobs:
         run: python -m pip install -r requirements-pipeline.txt
       - name: Check configuration
         # Reports only which required values are missing, never their contents.
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
         run: |
           missing=""
           for name in CITY_LAT CITY_LON HOPSWORKS_PROJECT HOPSWORKS_API_KEY; do
@@ -68,6 +69,10 @@ jobs:
           fi
           python -m agentweather.cli check-config > /dev/null
       - name: Run
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+          OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
+          AQICN_API_TOKEN: ${{ secrets.AQICN_API_TOKEN }}
         run: |
           case "$COMMAND" in
             ingest)             python -m agentweather.cli ingest ;;

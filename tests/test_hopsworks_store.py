@@ -14,7 +14,7 @@ from agentweather.feature_store.schemas import (
     WEATHER_FV,
     WEATHER_TARGETS,
 )
-from agentweather.feature_store.store import HopsworksStore
+from agentweather.feature_store.store import HopsworksStore, StoreReadError
 from agentweather.features.schema import TS
 from agentweather.pipelines import core
 from tests.pipeline_fakes import H0, collection
@@ -53,6 +53,9 @@ class Query:
 
     def read(self, dataframe_type):
         assert dataframe_type == "pandas"
+        self.fg.reads += 1
+        if self.fg.read_errors:
+            raise self.fg.read_errors.pop(0)
         return self.fg.data
 
 
@@ -60,6 +63,7 @@ class FakeFG:
     def __init__(self, name, data=None):
         self.name, self.data = name, data
         self.inserts, self.filters, self.deleted = [], [], False
+        self.reads, self.read_errors = 0, []
 
     def insert(self, df, write_options):
         self.inserts.append((df, write_options))
@@ -83,11 +87,13 @@ class FakeFS:
     def __init__(self, existing=None):
         self.groups = dict(existing or {})
         self.created, self.views = [], []
+        self.lookup_error = None
 
     def get_feature_group(self, name, version):
-        if name not in self.groups:
-            raise RuntimeError(f"feature group {name} not found")
-        return self.groups[name]
+        # hsfs 5.2.5: None when the group does not exist; other failures raise
+        if self.lookup_error is not None:
+            raise self.lookup_error
+        return self.groups.get(name)
 
     def get_or_create_feature_group(self, **kw):
         self.created.append(kw)
@@ -169,8 +175,53 @@ def test_read_of_missing_group_is_empty(fake_hopsworks):
     assert out.empty and list(out.columns) == WEATHER_FEATURES.column_names
 
 
+def test_read_retries_then_succeeds(fake_hopsworks):
+    fs, _ = fake_hopsworks
+    fg = fs.groups["raw_observations"] = FakeFG("raw_observations", None)
+    fg.read_errors = [ConnectionError("blip")]
+    waits = []
+    out = HopsworksStore(_settings(), sleep=waits.append).read(RAW_OBSERVATIONS)
+    assert out.empty and fg.reads == 2 and waits == [2.0]
+
+
+def test_failed_read_raises_instead_of_reading_as_empty(fake_hopsworks):
+    # An empty frame would look like "no data": the hourly run could then mark hours
+    # missing or rewrite served rows. A read that keeps failing must abort the run.
+    fs, _ = fake_hopsworks
+    fg = fs.groups["raw_observations"] = FakeFG("raw_observations", None)
+    fg.read_errors = [ConnectionError("token=HW-SECRET")] * 3
+    waits = []
+    with pytest.raises(StoreReadError, match="after 3 attempts: ConnectionError") as err:
+        HopsworksStore(_settings(), sleep=waits.append).read(RAW_OBSERVATIONS)
+    assert "HW-SECRET" not in str(err.value)
+    assert fg.reads == 3 and waits == [2.0, 4.0]
+
+
+def test_group_lookup_errors_propagate(fake_hopsworks):
+    fs, _ = fake_hopsworks
+    fs.lookup_error = PermissionError("403")
+    with pytest.raises(PermissionError):
+        HopsworksStore(_settings()).read(RAW_OBSERVATIONS)
+
+
+def test_feature_view_deferred_until_both_groups_exist(fake_hopsworks):
+    # get_or_create_feature_group returns an unsaved group; a view must not be built
+    # on it. The first run that has written both groups creates the view.
+    fs, _ = fake_hopsworks
+    store = HopsworksStore(_settings())
+    store.ensure_feature_view(WEATHER_FV)
+    fs.groups[WEATHER_FEATURES.name] = FakeFG(WEATHER_FEATURES.name)
+    store.ensure_feature_view(WEATHER_FV)
+    assert fs.views == []
+    fs.groups[WEATHER_TARGETS.name] = FakeFG(WEATHER_TARGETS.name)
+    store.ensure_feature_view(WEATHER_FV)
+    assert len(fs.views) == 1
+
+
 def test_feature_view_joins_labels_with_helper_columns(fake_hopsworks):
     fs, _ = fake_hopsworks
+    for spec in (WEATHER_FEATURES, WEATHER_TARGETS):
+        fs.groups[spec.name] = FakeFG(spec.name)
     HopsworksStore(_settings()).ensure_feature_view(WEATHER_FV)
     view = fs.views[0]
     assert view["name"] == "weather_fv" and view["version"] == 1

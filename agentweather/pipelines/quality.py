@@ -19,12 +19,18 @@ from agentweather.features.schema import TS
 
 log = logging.getLogger(__name__)
 
-# Absent hours this recent with no readable log row are treated as delayed.
+# Default for Settings.delay_grace_hours: absent hours this recent, newer than any
+# readable log row, are treated as delayed (they may still become readable).
 LOG_GRACE = pd.Timedelta(6, unit="h")
 
 
-def classify_absent(absent: set, logs: pd.DataFrame, now: pd.Timestamp) -> tuple[set, set]:
-    """Split absent hours into (delayed, missing) using the readable ingestion log."""
+def classify_absent(
+    absent: set, logs: pd.DataFrame, now: pd.Timestamp, grace: pd.Timedelta = LOG_GRACE
+) -> tuple[set, set]:
+    """Split absent hours into (delayed, missing) using the readable ingestion log.
+
+    `grace` should exceed the usual write-to-read delay (see visibility_latency_s in
+    ingestion_log): past it, an unlogged absent hour counts as genuinely missing."""
     written: set = set()
     covered: list[tuple[pd.Timestamp, pd.Timestamp]] = []
     latest_hourly = None  # newest readable hourly run; logs are written in order
@@ -48,7 +54,7 @@ def classify_absent(absent: set, logs: pd.DataFrame, now: pd.Timestamp) -> tuple
             delayed.add(h)
         elif any(s <= h <= e for s, e in covered):
             missing.add(h)  # a run covered this hour and found no data
-        elif h > now - LOG_GRACE and (latest_hourly is None or h > latest_hourly):
+        elif h > now - grace and (latest_hourly is None or h > latest_hourly):
             delayed.add(h)  # newer than any readable log: may still appear
         else:
             missing.add(h)
@@ -82,13 +88,19 @@ def inference_frame(features: pd.DataFrame) -> pd.DataFrame:
     return features[[TS, *WEATHER_FV.features, "window_complete", "imputed_flags"]]
 
 
-def select_training_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Rows fit for training, plus how many were excluded and why (never silent).
+def select_training_rows(
+    df: pd.DataFrame, labels: list[str] | None = None
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Rows fit for training on `labels` (default: all), plus how many were excluded
+    and why (never silent).
 
-    Excluded: incomplete windows (delayed data), rows without labels yet, and rows
-    whose features are missing (warm-up hours, long gaps)."""
+    Excluded: incomplete windows (delayed data), rows where any requested label is
+    missing (not due yet, unobserved or imputed label hour), and rows whose features
+    are missing (warm-up hours, long gaps). Train per target with `labels=[...]` so a
+    missing label for one target does not drop the row for the others."""
+    labels = list(labels or WEATHER_FV.labels)
     complete = df["window_complete"].astype(bool)
-    has_label = df[list(WEATHER_FV.labels)].notna().all(axis=1)
+    has_label = df[labels].notna().all(axis=1)
     has_features = df[list(WEATHER_FV.features)].notna().all(axis=1)
     reasons = {
         "total": len(df),

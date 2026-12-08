@@ -23,10 +23,35 @@ def test_feature_group_columns_match_build_features():
     assert [c for c in built.columns if c.startswith("target_")] == S.TARGET_COLS
 
 
-def test_feature_list_change_requires_version_bump():
-    # Fails whenever feature engineering changes: update FEATURES_FINGERPRINT and
-    # bump WEATHER_FEATURES.version together (Hopsworks schemas are fixed per version).
-    assert S.schema_fingerprint(S.WEATHER_FEATURES) == S.FEATURES_FINGERPRINT
+@pytest.mark.parametrize("spec", [*S.FEATURE_GROUPS, S.WEATHER_FV], ids=lambda s: s.name)
+def test_schema_change_requires_version_bump(spec):
+    # Fails whenever a schema changes: bump the spec's version and add a new
+    # SCHEMA_FINGERPRINTS entry (Hopsworks schemas are fixed per version).
+    assert S.schema_fingerprint(spec) == S.SCHEMA_FINGERPRINTS[(spec.name, spec.version)]
+
+
+def transform_fixture(n=200):
+    """Deterministic, varied observations (with gaps flagged) for the value fingerprint."""
+    ts = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    i = np.arange(n, dtype="float64")
+    frame = pd.DataFrame({TS: ts})
+    for k, c in enumerate(OBSERVATION_COLS):
+        frame[c] = 10 + 5 * np.sin(i / (6 + k)) + (i % (3 + k)) / 4
+    frame["imputed_flags"] = (i % 17 == 0).astype("int64")
+    return frame
+
+
+def transform_fingerprint(frame):
+    built = build_features(frame)
+    text = built.to_csv(index=False, float_format="%.4f", lineterminator="\n")
+    return S._digest(text)
+
+
+def test_feature_values_change_requires_version_bump():
+    # Catches changes to how features are computed even when the columns stay the
+    # same: bump WEATHER_FEATURES.version and add a TRANSFORM_FINGERPRINTS entry.
+    fp = transform_fingerprint(transform_fixture())
+    assert fp == S.TRANSFORM_FINGERPRINTS[S.WEATHER_FEATURES.version]
 
 
 def test_feature_view_uses_model_features_only():

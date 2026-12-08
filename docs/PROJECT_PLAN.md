@@ -67,15 +67,23 @@ Code: `agentweather/feature_store/` (specs, validation, Hopsworks adapter) and `
 | `agent_failure_log` v1 | `call_id` | M5 | Failed LLM calls: error type, message, fallback used |
 | `drift_log` v1 | `event_id` | M5 | Time, metric, drift type (data/model), score, threshold, action taken |
 
-**Why labels live in their own group.** A feature row is written once, at its hour, and never rewritten, so training sees exactly the features inference saw. Labels arrive 24 h later as appends to `weather_targets`.
+**Why labels live in their own group.** A feature row the hourly run served with a complete window is never rewritten, so training sees exactly the features inference saw. Labels arrive 24 h later in `weather_targets`. A label is written only when its hour was observed, and each `target_*` value is blanked when any observation it depends on was imputed at the label hour (for example, the air source missed the hour while the weather source reported it). Otherwise a carried-forward value would become a label that equals the lag features and rewards persistence.
 
 **Feature view:** `weather_fv` v1 = `weather_features` (model features only) left-joined with `weather_targets` on `ts`; labels are the `target_*` columns. `window_complete`, `imputed_flags` and `target_imputed_flags` are helper columns, returned with the data but never model inputs. Rows without a label yet (newest 24 h) are used only for inference.
 
-**Schema validation.** Every frame is checked against its spec before writing: exact columns, fixed dtypes, non-null unique primary key, UTC whole-hour event times; a mismatch aborts the write. The `weather_features` columns are derived from `build_features()`, and a frozen fingerprint makes any feature change fail a test until the feature group version is bumped.
+**Schema validation.** Every frame is checked against its spec before writing: exact columns, fixed dtypes, non-null unique primary key, UTC whole-hour event times; a mismatch aborts the write. The `weather_features` columns are derived from `build_features()`.
+
+**Schema versioning.** Hopsworks fixes a group's schema per version, and served rows are never rewritten, so any change goes into a new version:
+- `SCHEMA_FINGERPRINTS` freezes the columns of every feature group, and the feature and label lists of `weather_fv`, per version.
+- `TRANSFORM_FINGERPRINTS` freezes the feature values `build_features()` produces from a fixed input, so a change in how features are computed is caught even when the columns stay the same.
+
+A change fails a test until the version is bumped and a new entry is added. Old entries stay.
 
 **Testing**
-- Schemas equal the `build_features` output; a changed feature list fails until the version is bumped; validation rejects bad frames.
-- `MemoryStore` (upsert semantics, optional write-to-read delay) stands in for Hopsworks in unit tests; the adapter is tested against a fake client.
+- Schemas equal the `build_features` output; a changed schema or changed feature values fail until the version is bumped; validation rejects bad frames.
+- `MemoryStore` (upsert semantics, optional write-to-read delay) stands in for Hopsworks in unit tests; the adapter is tested against a fake client (read retries, lookup errors, feature view deferral).
+
+**Hopsworks behaviour: checked vs assumed.** Checked against the hopsworks 5.2.5 client source: `insert` defaults to upsert, `write_options={"wait_for_job": ...}`, `get_feature_group` returns `None` for a missing group, `get_or_create_feature_group` returns an unsaved group, and the signatures of `Query.join`, `get_or_create_feature_view` and `login`. Assumed, and not yet run against a live project: that upserts on a Delta group replace changed values, that naive-UTC filters select the right hours, how long writes take to become readable, the use of helper columns from the joined group, and the cost of one materialisation job per insert (about 4 per hourly run). The integration test checks these once credentials exist.
 - One integration test (`RUN_HOPSWORKS_INTEGRATION=1`) writes to and reads back from `*_test` groups, re-inserts without duplicates, then deletes them.
 
 ---
@@ -85,21 +93,40 @@ Code: `agentweather/feature_store/` (specs, validation, Hopsworks adapter) and `
 Both pipelines run the same transformation (`pipelines/core.py`): raw rows → fuse (fixed source priority) → impute → `build_features` → feature rows and label rows. They differ only in which hours they process.
 
 ### 4.1 Hourly ingestion: `python -m agentweather.cli ingest` (`feature-pipeline.yml`, minute 5 of every hour)
+The run at hour H serves the feature row for **F = H − 1**. Providers stamp readings with their measurement hour, so at H the current hour is often not observed yet, while a backfilled row always has its own hour. Serving H − 1 keeps live rows built from the same data as backfilled ones.
+
 1. Collect live sources; upsert their rows into `raw_observations`.
 2. Read the readable raw rows for the last 8 days and add this run's rows. A 7-day window covers every lag, rolling window and imputation chain; the extra day lets recent rows be repaired.
-3. Classify each hour with no readable raw row as **delayed** (a run logged writing it, or it is newer than any readable log) or **missing** (genuinely no data).
-4. Write the feature row for this hour (`window_complete = False` when its window has delayed hours) and repair rows of the last 24 h that can now be computed completely. Write labels for hours 24–48 h ago whose label hour is readable.
-5. Poll until this run's raw rows are readable (up to `VISIBILITY_TIMEOUT_SECONDS`) and record the latency.
+3. Classify each hour with no readable raw row:
+   - **delayed:** a run logged writing it, or it is newer than any readable log and younger than `DELAY_GRACE_HOURS` (default 6)
+   - **missing:** genuinely no data
+4. Write the feature row for F (`window_complete = False` when its window has delayed hours), plus repairs among the 24 h before F:
+   - rows written incomplete that can now be computed completely
+   - rows no run wrote (an interrupted run), once they are older than the grace period and no readable log shows them written
+
+   Write labels for hours 24–48 h ago whose label hour is readable.
+5. Poll until every `(source, ts)` row this run wrote is readable (up to `VISIBILITY_TIMEOUT_SECONDS`) and record the latency.
 6. Write an `ingestion_log` row.
 
-**Testing:** a re-run of the same hour gives one row per group; a full source outage still writes an imputed row and logs the error; delayed hours mark the row incomplete and a later run repairs it; genuinely missing hours do not; visibility latency is measured and timeouts are recorded.
+A Feature Store read that fails is retried (3 attempts with backoff), then aborts the run. An empty result would look like missing data and could mark hours missing or rewrite rows. A run that dies part-way writes no log row, and later runs repair what it missed.
+
+**Testing:**
+- A re-run of the same hour gives one row per group.
+- A full source outage still writes an imputed row and logs the error.
+- Delayed hours mark the row incomplete, and a later run repairs it; genuinely missing hours do not.
+- Visibility latency is measured against the exact keys written, and timeouts are recorded.
+- A row lost to an interrupted run is written later, with the backfill's values.
+- A failed read aborts the run without writing anything.
 
 ### 4.2 Backfill: `python -m agentweather.cli backfill --start … --end …` / `--fill-gaps`
-Fetches history in 30-day chunks up to the cutoff (now − 5 days; Open-Meteo's newest days are provisional) and builds features with 7 days of readable history before `start` as warm-up. Feature and label rows that already exist complete are left untouched, so hours the hourly run served keep their features and repeating a backfill writes nothing new.
+Fetches history in 30-day chunks up to the cutoff (now − 5 days; Open-Meteo's newest days are provisional) and builds features with 7 days of readable history before `start` as warm-up.
+- Rows the hourly run served with a complete window are never touched.
+- Rows an earlier backfill wrote are recomputed: the same data gives the same values, and a chunk whose API call failed gets repaired.
+- Hours of a chunk where a source failed are treated as unavailable: rows whose window contains them are written `window_complete = False`, and no labels are written for them, until a backfill succeeds.
 
 **Warm-up and the 5-day gap.** After go-live, the hours between the backfill cutoff and the first hourly run have no data. Hourly rows count them as missing (lag features need ~24 h of live data to fill in; long gaps stay missing and those rows drop out of training). Rows whose window is still uncertain are marked incomplete and repaired automatically. Once the gap is older than the cutoff (≥ 5 days after go-live), `backfill --fill-gaps` (or the workflow's `backfill-fill-gaps` option) fetches it. `check-gaps` lists every hour with no raw data, and each run logs `window_missing_hours`.
 
-**Testing:** backfill and hourly produce identical features and labels for the same hour, with and without gaps; features never change when future observations change; labels equal the observations exactly 24 h later and the newest 24 h have none; chunks have no gaps or overlaps and nothing past the cutoff is stored; repeated backfills create no duplicates; gap filling leaves served rows untouched.
+**Testing:** backfill and hourly produce identical features and labels for the same hour, with and without gaps; features never change when future observations change; labels equal the observations exactly 24 h later and the newest 24 h have none; chunks have no gaps or overlaps and nothing past the cutoff is stored; repeated backfills create no duplicates and the same values; a failed chunk leaves rows incomplete and a re-run repairs them; gap filling leaves served rows untouched; labels from imputed observations are blanked.
 
 ### 4.3 Training pipeline: `pipelines/training_pipeline.py` (daily + on drift)
 - Read `weather_fv`; time-based split: train = all but the last 30 days, validation = last 30 days.

@@ -107,7 +107,7 @@ For GitHub Actions, add the same keys as **repository secrets**.
 
 ## 🗄️ Feature Store (Hopsworks)
 
-Feature groups: `raw_observations`, `weather_features` (one row per hour, written once), `weather_targets` (24 h-ahead labels, written 24 h later) and `ingestion_log`. They're joined in the feature view `weather_fv`. Backfill and hourly ingestion share one transformation, so training and live inference use identical feature definitions. Design and quality rules: [docs/PROJECT_PLAN.md §3–4](docs/PROJECT_PLAN.md).
+Feature groups: `raw_observations`, `weather_features` (one row per hour; the run at hour H serves the row for H − 1), `weather_targets` (24 h-ahead labels, written 24 h later) and `ingestion_log`. They're joined in the feature view `weather_fv`. Backfill and hourly ingestion share one transformation, so training and live inference use identical feature definitions. Design and quality rules: [docs/PROJECT_PLAN.md §3–4](docs/PROJECT_PLAN.md).
 
 **1. Credentials.** In `.env` (local / Docker):
 
@@ -149,9 +149,13 @@ gh variable set CITY_LAT --body "31.5204"
 gh variable set CITY_LON --body "74.3587"
 ```
 
+Optional variables: `HOPSWORKS_HOST` (self-hosted clusters), `VISIBILITY_TIMEOUT_SECONDS` (default 300) and `DELAY_GRACE_HOURS` (default 6). Secrets are passed only to the steps that run the pipeline, not to the dependency install.
+
 GitHub runs scheduled workflows only from the default branch (`main`), so the hourly schedule starts when the workflow reaches `main`.
 
 **Warm-up after go-live.** The backfill stops 5 days ago, because Open-Meteo's newest days are provisional. The first live hours therefore follow a gap: lag features fill in after about 24 h, and rows whose window is uncertain are marked incomplete, then repaired automatically. After 5 days, run `backfill --fill-gaps` to close the gap. `check-gaps` and the `window_missing_hours` value in `ingestion_log` show what's still missing.
+
+**Not yet verified on a live Hopsworks project.** The client calls are checked against hopsworks 5.2.5, and the pipelines are tested against an in-memory store. The real write-to-read latency, the upsert behaviour on Delta groups, and the per-insert materialisation jobs on the free tier are checked by the integration test (`RUN_HOPSWORKS_INTEGRATION=1`). Run it once credentials exist, and set `DELAY_GRACE_HOURS` above the latency it reports.
 
 ## 🐳 Docker
 

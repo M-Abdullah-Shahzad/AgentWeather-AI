@@ -8,6 +8,8 @@ never creates duplicate rows.
 """
 
 import logging
+import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -25,6 +27,10 @@ from agentweather.feature_store.schemas import (
 from agentweather.features.schema import TS
 
 log = logging.getLogger(__name__)
+
+
+class StoreReadError(RuntimeError):
+    """The Feature Store could not be read. Runs abort instead of guessing."""
 
 
 class FeatureStore(Protocol):
@@ -116,9 +122,18 @@ class MemoryStore:
 class HopsworksStore:
     """Hopsworks Feature Store. Feature groups are offline (Delta/Hudi) with upsert."""
 
-    def __init__(self, settings: Settings, suffix: str = "") -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        suffix: str = "",
+        *,
+        read_attempts: int = 3,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.settings = settings
         self.suffix = suffix
+        self.read_attempts = read_attempts
+        self._sleep = sleep
         self._fs: Any = None
         self._project: Any = None
         self._groups: dict[str, Any] = {}
@@ -142,20 +157,19 @@ class HopsworksStore:
         return self._fs
 
     def _existing(self, spec: FeatureGroupSpec) -> Any:
+        """The saved feature group, or None when it does not exist yet. Other errors
+        (network, permissions) propagate: they must not look like "no data"."""
         spec = self._spec(spec)
         if spec.name in self._groups:
             return self._groups[spec.name]
-        fs = self.connect()  # login/config errors must surface, not read as "no group"
-        try:
-            fg = fs.get_feature_group(spec.name, version=spec.version)
-        except Exception as exc:  # noqa: BLE001 - hsfs raises various types for "not found"
-            log.debug("feature group %s v%s not found: %s", spec.name, spec.version, exc)
-            fg = None
-        if fg is not None:
+        fg = self.connect().get_feature_group(spec.name, version=spec.version)
+        if fg:
             self._groups[spec.name] = fg
-        return fg
+            return fg
+        return None
 
     def _get_or_create(self, spec: FeatureGroupSpec) -> Any:
+        """Existing group, or a new unsaved one (hsfs saves it on the first insert)."""
         fg = self._existing(spec)
         if fg is None:
             s = self._spec(spec)
@@ -168,7 +182,6 @@ class HopsworksStore:
                 online_enabled=False,
                 statistics_config=False,
             )
-            self._groups[s.name] = fg
         return fg
 
     def insert(self, spec: FeatureGroupSpec, df: pd.DataFrame, wait: bool = False) -> int:
@@ -177,9 +190,13 @@ class HopsworksStore:
             return 0
         fg = self._get_or_create(spec)
         fg.insert(df, write_options={"wait_for_job": wait})
+        self._groups[self._spec(spec).name] = fg  # saved now
         return len(df)
 
     def read(self, spec, start=None, end=None) -> pd.DataFrame:
+        """Rows with event time in [start, end]. A missing group reads as empty; a
+        failed read is retried, then raises StoreReadError (never an empty frame,
+        which pipelines would mistake for missing data)."""
         fg = self._existing(spec)
         if fg is None:
             return empty_frame(spec)
@@ -191,17 +208,28 @@ class HopsworksStore:
         ):
             if c is not None:
                 cond = c if cond is None else cond & c
-        query = fg.select_all() if cond is None else fg.select_all().filter(cond)
-        try:
-            df = query.read(dataframe_type="pandas")
-        except Exception as exc:  # noqa: BLE001 - a group with no materialised data yet
-            log.warning("read %s failed (treated as no visible rows): %s", spec.name, exc)
-            return empty_frame(spec)
-        return conform(df, spec)
+        last_error: Exception | None = None
+        for attempt in range(self.read_attempts):
+            query = fg.select_all() if cond is None else fg.select_all().filter(cond)
+            try:
+                return conform(query.read(dataframe_type="pandas"), spec)
+            except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
+                last_error = exc
+                log.warning("read %s failed (attempt %d): %s", spec.name, attempt + 1, exc)
+                if attempt + 1 < self.read_attempts:
+                    self._sleep(2.0 * 2**attempt)
+        raise StoreReadError(
+            f"reading {spec.name} failed after {self.read_attempts} attempts: "
+            f"{type(last_error).__name__}"
+        )
 
     def ensure_feature_view(self, fv: FeatureViewSpec) -> None:
-        features = self._get_or_create(WEATHER_FEATURES)
-        targets = self._get_or_create(WEATHER_TARGETS)
+        """Create the view once both groups exist (are saved); until then, skip."""
+        features = self._existing(WEATHER_FEATURES)
+        targets = self._existing(WEATHER_TARGETS)
+        if features is None or targets is None:
+            log.info("feature view %s deferred: feature groups not created yet", fv.name)
+            return
         left = [TS, *fv.features, "window_complete", "imputed_flags"]
         right = [*fv.labels, "target_imputed_flags"]
         query = features.select(left).join(targets.select(right), on=[TS], join_type="left")

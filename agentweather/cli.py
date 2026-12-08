@@ -96,6 +96,9 @@ def print_report(report) -> None:
     if report.nulled_values:
         print(f"out-of-range values set to missing: {report.nulled_values}")
     if report.mode == "hourly":
+        from agentweather.pipelines.core import FEATURE_LAG
+
+        print(f"feature_hour={report.run_hour - FEATURE_LAG:%Y-%m-%dT%H:00Z}")
         latency = "timed out" if report.visibility_timed_out else f"{report.visibility_latency_s}s"
         print(f"raw write-to-read visibility: {latency}")
     for note in report.notes:

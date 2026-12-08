@@ -6,9 +6,13 @@
   closed by re-running the backfill later (`--fill-gaps`).
 * Builds features for [start, end] from the fetched rows plus 7 days of readable
   raw history before `start` (lag/rolling warm-up), exactly like the hourly window.
-* Feature and label rows that already exist with a complete window are left as
-  they are: hours the hourly run already served keep the features it served, and
-  repeating a backfill writes nothing new.
+* Feature rows the hourly run served with a complete window are never touched.
+  Rows a backfill wrote earlier are recomputed (same values for the same data), so
+  re-running a backfill repairs rows from a chunk whose API call failed. Upserts
+  on the primary key mean repeated backfills never create duplicates.
+* Hours of a chunk where a source failed are "unavailable": their rows, and rows
+  whose window contains them, are written with window_complete = False so they are
+  excluded from training until a later backfill succeeds.
 """
 
 import logging
@@ -62,12 +66,17 @@ def run_backfill(
         return report
 
     # 1. Fetch and store raw rows chunk by chunk
-    fetched = []
+    fetched, unavailable = [], set()
     for chunk_start, chunk_end in core.date_chunks(start, range_end.date(), chunk_days):
         c = collect(settings, chunk_start, chunk_end, now=now)
         for name, st in c.status.items():
             key = f"{name}[{chunk_start:%Y-%m-%d}]"
             report.source_status[key] = st
+        if not all(core.status_ok(st) for st in c.status.values()):
+            first = pd.Timestamp(chunk_start, tz="UTC")
+            last = min(pd.Timestamp(chunk_end, tz="UTC") + pd.Timedelta(23, unit="h"), range_end)
+            unavailable |= set(core.hours(first, last))
+            report.notes.append(f"source failure in chunk {chunk_start}..{chunk_end}")
         raw, nulled = core.raw_rows(c, report.run_id, started_at)
         for col, n in nulled.items():
             report.nulled_values[col] = report.nulled_values.get(col, 0) + n
@@ -87,26 +96,28 @@ def run_backfill(
     # hours can be delayed (written by an earlier run, not yet readable).
     warm_absent = {h for h in all_hours if h < range_start and h not in present}
     logs = store.read(INGESTION_LOG, window_start, range_end)
-    delayed, _ = classify_absent(warm_absent, logs, started_at.floor("h"))
+    grace = pd.Timedelta(settings.delay_grace_hours, unit="h")
+    delayed, _ = classify_absent(warm_absent, logs, started_at.floor("h"), grace)
+    delayed |= unavailable
 
-    # 3. Features and labels, skipping rows that already exist complete
+    # 3. Features and labels; rows the hourly run served complete are kept as served
     built = core.build(window_raw, window_start, range_end)
     quality = core.window_quality(all_hours, present, delayed)
     features = core.feature_rows(built, quality, "backfill", started_at)
     features = features[features[TS] >= range_start]
     existing = store.read(WEATHER_FEATURES, range_start, range_end)
     if not existing.empty:
-        done = existing[existing["window_complete"].astype(bool)][TS]
-        features = features[~features[TS].isin(done)]
+        served = existing["window_complete"].astype(bool) & (existing["run_mode"] == "hourly")
+        features = features[~features[TS].isin(existing[served][TS])]
     if not features.empty:
         report.rows_features = store.insert(WEATHER_FEATURES, features)
 
     targets = core.target_rows(built, started_at)
-    # Same rule as the hourly run: only labels whose hour was actually observed
-    targets = targets[(targets[TS] >= range_start) & targets["target_ts"].isin(present)]
-    have = store.read(WEATHER_TARGETS, range_start, range_end)
-    if not have.empty:
-        targets = targets[~targets[TS].isin(have[TS])]
+    # Same rule as the hourly run: only labels whose hour was actually observed (and
+    # not in a chunk where a source failed). Labels are never served, so recomputing
+    # existing ones is safe.
+    observed = present - unavailable
+    targets = targets[(targets[TS] >= range_start) & targets["target_ts"].isin(observed)]
     if not targets.empty:
         report.rows_targets = store.insert(WEATHER_TARGETS, targets)
     store.ensure_feature_view(WEATHER_FV)

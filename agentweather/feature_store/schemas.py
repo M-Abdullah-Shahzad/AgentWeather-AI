@@ -5,10 +5,17 @@ fixed dtypes, non-null unique primary keys and UTC on-the-hour event times. A
 mismatch raises `SchemaError` and nothing is written.
 
 The `weather_features` columns are derived from `build_features()` itself, so the
-spec cannot drift from the code that produces the data. `FEATURES_FINGERPRINT`
-freezes that column list: when feature engineering changes, a test fails until
-the fingerprint is updated *and* the feature group version is bumped (Hopsworks
-feature group schemas are fixed per version).
+spec cannot drift from the code that produces the data.
+
+Versioning. Rows already served are never rewritten, so a change to a schema *or* to
+how values are computed must go into a new version. `SCHEMA_FINGERPRINTS` freezes
+every feature group's columns and the feature view's feature/label lists per version,
+and `TRANSFORM_FINGERPRINTS` freezes the output of the feature transformation on a
+fixed input (tests/test_feature_store_schemas.py). Tests fail when either changes
+until a new version is added (old entries stay, so history is never silently rewritten):
+* feature columns or values change → bump WEATHER_FEATURES and WEATHER_FV
+* label columns or values change   → bump WEATHER_TARGETS and WEATHER_FV
+* raw / log columns change          → bump that group
 """
 
 import hashlib
@@ -185,13 +192,29 @@ WEATHER_FV = FeatureViewSpec(
 )
 
 
-def schema_fingerprint(spec: FeatureGroupSpec) -> str:
-    text = "\n".join(f"{name}:{kind}" for name, kind in spec.columns)
+def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-# Update together with WEATHER_FEATURES.version when feature engineering changes.
-FEATURES_FINGERPRINT = "3fee13bac8023676"
+def schema_fingerprint(spec: FeatureGroupSpec | FeatureViewSpec) -> str:
+    if isinstance(spec, FeatureViewSpec):
+        parts = [*spec.features, "|", *spec.labels, "|", *spec.helper_columns]
+        return _digest("\n".join(parts))
+    return _digest("\n".join(f"{name}:{kind}" for name, kind in spec.columns))
+
+
+# (name, version) -> fingerprint. Add an entry for each new version; never edit one.
+SCHEMA_FINGERPRINTS: dict[tuple[str, int], str] = {
+    ("raw_observations", 1): "27f9f5fdf3e67c0d",
+    ("weather_features", 1): "3fee13bac8023676",
+    ("weather_targets", 1): "99d85c2ad18ba1c0",
+    ("ingestion_log", 1): "716cb85f48d9e6b4",
+    ("weather_fv", 1): "06ccd00ae388dd74",
+}
+
+# weather_features version -> fingerprint of build_features() values on the fixed
+# fixture in tests/test_feature_store_schemas.py (catches value-only changes).
+TRANSFORM_FINGERPRINTS: dict[int, str] = {1: "9c679aaa5b25aa17"}
 
 
 # Physically possible ranges; raw values outside become missing (then imputed).

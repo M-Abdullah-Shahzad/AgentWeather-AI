@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     hopsworks_host: str = ""  # blank = Hopsworks Serverless (the client's default host)
     # How long an hourly run waits to see its own raw rows readable in Hopsworks.
     visibility_timeout_seconds: int = 300
+    # Absent raw hours newer than this, with no readable log row, count as delayed
+    # (not missing). Keep it above the usual write-to-read delay.
+    delay_grace_hours: int = 6
 
     groq_api_key: SecretStr = SecretStr("")
     llm_model: str = "llama-3.3-70b-versatile"
