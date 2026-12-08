@@ -34,7 +34,7 @@ ENV PATH=/opt/venv/bin:$PATH \
     PYTHONPATH=/app
 RUN groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid app --create-home --home-dir /home/app app \
- && mkdir /app && chown app:app /app
+ && mkdir -p /app/data && chown -R app:app /app
 COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
 COPY --chown=app:app agentweather/ ./agentweather/

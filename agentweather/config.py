@@ -1,6 +1,7 @@
 """Central settings, loaded from environment variables / .env."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -34,6 +35,11 @@ class Settings(BaseSettings):
 
     openweather_api_key: SecretStr = SecretStr("")
     aqicn_api_token: SecretStr = SecretStr("")
+
+    # "local": Parquet files under LOCAL_DATA_DIR (no account needed); "hopsworks": the
+    # managed Feature Store and Model Registry (needs HOPSWORKS_API_KEY / _PROJECT).
+    feature_store_backend: Literal["local", "hopsworks"] = "local"
+    local_data_dir: str = "data"
 
     hopsworks_api_key: SecretStr = SecretStr("")
     hopsworks_project: str = ""

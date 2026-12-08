@@ -26,6 +26,8 @@ services:
         required: false   # CI and first runs work without it; settings fall back to defaults
     command: ["check-config"]
     restart: "no"         # one-shot job; GitHub Actions does the scheduling
+    volumes:
+      - data:/app/data    # local Feature Store (FEATURE_STORE_BACKEND=local)
     <<: *hardening
 
   test:
@@ -36,3 +38,6 @@ services:
     image: agentweather-test:local
     restart: "no"
     <<: *hardening
+
+volumes:
+  data:

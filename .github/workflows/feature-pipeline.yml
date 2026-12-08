@@ -35,6 +35,8 @@ jobs:
       CITY_NAME: ${{ vars.CITY_NAME }}
       CITY_LAT: ${{ vars.CITY_LAT }}
       CITY_LON: ${{ vars.CITY_LON }}
+      # The scheduled pipeline always writes to Hopsworks (a runner's disk is discarded)
+      FEATURE_STORE_BACKEND: hopsworks
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       VISIBILITY_TIMEOUT_SECONDS: ${{ vars.VISIBILITY_TIMEOUT_SECONDS }}

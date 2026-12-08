@@ -112,6 +112,10 @@ def build(raw: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataF
         raw = raw.assign(**{TS: t})[(t >= start) & (t <= end)]
     fused = fuse_raw(raw) if not raw.empty else fuse([])
     frame = pd.DataFrame({TS: hours(start, end)}).merge(fused, on=TS, how="left")
+    # With no raw rows at all (empty store and a full outage) the merged columns are
+    # untyped; values are always numeric.
+    value_cols = [c for c in frame.columns if c != TS]
+    frame[value_cols] = frame[value_cols].astype("float64")
     return build_features(impute(frame))
 
 

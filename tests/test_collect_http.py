@@ -93,6 +93,12 @@ def _patch_live(monkeypatch, *, uv=5.0, aqicn_fails=False):
         lambda *a: None if uv is None else _frame(uv_index=uv),
     )
     monkeypatch.setattr(collect.openmeteo, "fetch_current_uv", lambda *a: _frame(uv_index=3.0))
+    monkeypatch.setattr(
+        collect.openmeteo, "fetch_recent_weather", lambda *a: _frame(temperature_c=18.0)
+    )
+    monkeypatch.setattr(
+        collect.openmeteo, "fetch_recent_air_quality", lambda *a: _frame(pm2_5=40.0)
+    )
 
     def aqicn_feed(*a):
         if aqicn_fails:
@@ -105,8 +111,24 @@ def _patch_live(monkeypatch, *, uv=5.0, aqicn_fails=False):
 def test_collect_live_all_ok(monkeypatch):
     _patch_live(monkeypatch)
     c = collect.collect_live(_settings())
-    assert c.status == {"owm_weather": "ok", "owm_air": "ok", "owm_uv": "ok", "aqicn": "ok"}
-    assert len(c.frames) == 4
+    assert c.status == {
+        "owm_weather": "ok",
+        "owm_air": "ok",
+        "owm_uv": "ok",
+        "openmeteo_weather": "ok",
+        "openmeteo_air": "ok",
+        "aqicn": "ok",
+    }
+    assert len(c.frames) == 6
+    # Priority order: OpenWeather first, Open-Meteo after it, AQICN last
+    assert list(c.status) == [
+        "owm_weather",
+        "owm_air",
+        "owm_uv",
+        "openmeteo_weather",
+        "openmeteo_air",
+        "aqicn",
+    ]
     assert set(c.raw["aqicn"]["source"]) == {"aqicn"}
 
 
@@ -130,6 +152,23 @@ def test_collect_live_without_keys_skips_sources(monkeypatch):
     assert c.status["openweather"].startswith("skipped")
     assert c.status["aqicn"].startswith("skipped")
     assert c.status["openmeteo_uv"] == "ok"
+    # Without any key, Open-Meteo still provides weather and air quality
+    assert c.status["openmeteo_weather"] == "ok" and c.status["openmeteo_air"] == "ok"
+
+
+def test_recent_open_meteo_requests_past_hours_in_utc(monkeypatch):
+    from agentweather.ingestion import openmeteo
+
+    calls = []
+    payload = {"hourly": {"time": ["2026-03-10T11:00", "2026-03-10T12:00"], "pm2_5": [1, 2]}}
+    monkeypatch.setattr(openmeteo, "get_json", lambda url, params: calls.append(params) or payload)
+    df = openmeteo.fetch_recent_air_quality(31.5, 74.3)
+    assert calls[0]["past_hours"] == openmeteo.RECENT_PAST_HOURS
+    assert calls[0]["forecast_hours"] == 1 and calls[0]["timezone"] == "UTC"
+    assert str(df["ts"].dt.tz) == "UTC" and list(df["pm2_5"]) == [1, 2]
+    weather = openmeteo.fetch_recent_weather(31.5, 74.3)  # no weather vars in the payload
+    assert calls[1]["wind_speed_unit"] == "ms"
+    assert len(weather) == 2 and weather["temperature_c"].isna().all()
 
 
 def test_collect_requires_location():

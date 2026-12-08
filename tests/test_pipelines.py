@@ -580,3 +580,15 @@ def test_grace_period_comes_from_settings():
     assert classify_absent(absent, empty_logs, H0, pd.Timedelta(6, unit="h"))[0] == absent
     assert classify_absent(absent, empty_logs, H0, pd.Timedelta(2, unit="h"))[1] == absent
     assert settings(delay_grace_hours=2).delay_grace_hours == 2
+
+
+def test_first_run_on_an_empty_store_during_an_outage():
+    # Go-live while every source is down: nothing to build from, but the run must
+    # still finish, log the errors and write a row that is never used for training.
+    store = MemoryStore()
+    report = run_hourly(settings(), store, now=H0, collect=_failing)
+    assert report.status == "no_data"
+    row = row_at(store, WEATHER_FEATURES, H0 - HOUR)
+    assert np.isnan(row["temperature_c"])
+    assert not row["window_complete"]  # recent never-seen hours may still arrive
+    assert len(store.read(INGESTION_LOG)) == 1

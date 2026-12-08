@@ -70,7 +70,9 @@ def _require_location(s: Settings) -> tuple[float, float]:
 
 
 def collect_live(s: Settings, now: pd.Timestamp | None = None) -> Collection:
-    """Current hour from OpenWeather (weather, pollutants, UV) and AQICN."""
+    """Current hour from OpenWeather (weather, pollutants, UV) and AQICN, with
+    Open-Meteo (no key) as the lower-priority source for every variable: it fills
+    whatever OpenWeather lacks and keeps ingestion working without any API key."""
     lat, lon = _require_location(s)
     c = Collection(max_ts=now if now is not None else _now_hour())
     owm_key = s.openweather_api_key.get_secret_value()
@@ -82,8 +84,10 @@ def collect_live(s: Settings, now: pd.Timestamp | None = None) -> Collection:
         c.add("owm_uv", lambda: openweather.fetch_uv_onecall(lat, lon, owm_key))
     else:
         c.status["openweather"] = "skipped: no OPENWEATHER_API_KEY"
+    c.add("openmeteo_weather", lambda: openmeteo.fetch_recent_weather(lat, lon))
     if "owm_uv" not in c.raw:
         c.add("openmeteo_uv", lambda: openmeteo.fetch_current_uv(lat, lon))
+    c.add("openmeteo_air", lambda: openmeteo.fetch_recent_air_quality(lat, lon))
     if aqicn_token:
         c.add("aqicn", lambda: aqicn.fetch_feed(lat, lon, aqicn_token))
     else:
