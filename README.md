@@ -105,6 +105,58 @@ GROQ_API_KEY=...
 
 For GitHub Actions, add the same keys as **repository secrets**.
 
+## 🗄️ Feature Store (Hopsworks)
+
+Feature groups: `raw_observations`, `weather_features` (one row per hour; the run at hour H serves the row for H − 1), `weather_targets` (24 h-ahead labels, written 24 h later) and `ingestion_log`. They're joined in the feature view `weather_fv`. Backfill and hourly ingestion share one transformation, so training and live inference use identical feature definitions. Design and quality rules: [docs/PROJECT_PLAN.md §3–4](docs/PROJECT_PLAN.md).
+
+**1. Credentials.** In `.env` (local / Docker):
+
+| Variable | Where to get it |
+|---|---|
+| `HOPSWORKS_API_KEY` | Hopsworks → Account settings → API keys |
+| `HOPSWORKS_PROJECT` | Your Hopsworks project name |
+| `OPENWEATHER_API_KEY` | openweathermap.org (free plan) |
+| `AQICN_API_TOKEN` | aqicn.org/data-platform/token (optional) |
+| `CITY_NAME`, `CITY_LAT`, `CITY_LON` | `Lahore`, `31.5204`, `74.3587` |
+
+**2. Check the connection** (read-only):
+
+```powershell
+docker compose run --rm pipeline check-config
+docker compose run --rm pipeline check-hopsworks
+```
+
+**3. Backfill history, then ingest hourly:**
+
+```powershell
+docker compose run --rm pipeline backfill --start 2025-12-01 --end 2026-12-07   # stops 5 days ago
+docker compose run --rm pipeline ingest                                         # one hourly run
+docker compose run --rm pipeline check-gaps --days 30                           # hours with no data
+docker compose run --rm pipeline backfill --fill-gaps --days 30                 # close gaps older than 5 days
+```
+
+Without Docker, use `python -m agentweather.cli <command>` with the same arguments.
+
+**4. Schedule it.** `.github/workflows/feature-pipeline.yml` runs `ingest` at minute 5 of every hour, and has a manual run with `ingest`, `check-hopsworks`, `check-gaps` and `backfill-fill-gaps`. It needs these settings on the repository:
+
+```powershell
+gh secret set HOPSWORKS_API_KEY
+gh secret set OPENWEATHER_API_KEY
+gh secret set AQICN_API_TOKEN
+gh variable set HOPSWORKS_PROJECT --body "<your project>"
+gh variable set CITY_NAME --body "Lahore"
+gh variable set CITY_LAT --body "31.5204"
+gh variable set CITY_LON --body "74.3587"
+```
+
+Optional variables: `HOPSWORKS_HOST` (self-hosted clusters), `VISIBILITY_TIMEOUT_SECONDS` (default 300) and `DELAY_GRACE_HOURS` (default 6). Secrets are passed only to the steps that run the pipeline, not to the dependency install.
+
+GitHub runs scheduled workflows only from the default branch (`main`), so the hourly schedule starts when the workflow reaches `main`.
+
+**Warm-up after go-live.** The backfill stops 5 days ago, because Open-Meteo's newest days are provisional. The first live hours therefore follow a gap: lag features fill in after about 24 h, and rows whose window is uncertain are marked incomplete, then repaired automatically. After 5 days, run `backfill --fill-gaps` to close the gap. `check-gaps` and the `window_missing_hours` value in `ingestion_log` show what's still missing.
+
+**Not yet verified on a live Hopsworks project.** The client calls are checked against hopsworks 5.2.5, and the pipelines are tested against an in-memory store. The real write-to-read latency, the upsert behaviour on Delta groups, and the per-insert materialisation jobs on the free tier are checked by the integration test (`RUN_HOPSWORKS_INTEGRATION=1`). Run it once credentials exist, and set `DELAY_GRACE_HOURS` above the latency it reports.
+
 ## 🐳 Docker
 
 Docker gives a reproducible environment for the pipeline code and the test suite. Hopsworks stays the managed Feature Store and GitHub Actions stays the scheduler, so there is no local database or cron container. The dashboard and agent services will be added to Compose when those components exist.
@@ -185,12 +237,12 @@ AgentWeather-AI/
 ├── agentweather/            # Core Python package
 │   ├── ingestion/           # OpenWeather, AQICN, Open-Meteo clients
 │   ├── features/            # Fusion, imputation, feature engineering
-│   ├── feature_store/       # Hopsworks feature groups & views
+│   ├── feature_store/       # Feature group specs, validation, Hopsworks adapter
+│   ├── pipelines/           # Backfill, hourly ingestion, data quality
 │   ├── training/            # Baseline, SARIMAX, Ridge/RF, LSTM, evaluation
 │   ├── agents/              # LangGraph graph + four agents + LLM fallbacks
 │   ├── monitoring/          # Drift detection & logging
 │   └── config.py            # Settings loaded from .env
-├── pipelines/               # Entry points: feature, backfill, training, agents
 ├── dashboard/               # Streamlit app
 ├── notebooks/               # EDA
 ├── tests/                   # Unit tests

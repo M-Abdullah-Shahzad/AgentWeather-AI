@@ -52,36 +52,81 @@ An `imputed_flags` bitmask column records which fields were filled.
 
 ## 3. Feature Store design (Hopsworks)
 
-| Feature group | Primary key / event time | Contents |
-|---|---|---|
-| `raw_observations` v1 | `source`, `ts` | Untouched API payloads, flattened |
-| `weather_features` v1 | `ts` | Fused + imputed values, time features (hour, dow, month, cyclical sin/cos), lags (1, 3, 6, 24 h), rolling means/std (3, 6, 24 h), rate of change, `target_*` = value shifted −24 h |
-| `forecasts` v1 (**Forecast Ledger**) | `run_id`, `metric`, `target_ts` | Every forecast: run time, metric, horizon, value, model name/version, plus the shared graph state |
-| `alerts` v1 | `alert_id` | Metric, level, audience (public / sensitive / outdoor workers), message, rule id |
-| `weather_reports` v1 | `report_id` | News-style report text, model used, fallback flag |
-| `agent_call_log` v1 | `call_id` | Agent, prompt, response, latency (ms), status, model |
-| `agent_failure_log` v1 | `call_id` | Failed LLM calls: error type, message, fallback used |
-| `drift_log` v1 | `event_id` | Time, metric, drift type (data/model), score, threshold, action taken |
+Code: `agentweather/feature_store/` (specs, validation, Hopsworks adapter) and `agentweather/pipelines/` (backfill, hourly, quality). Feature groups are offline with upsert on the primary key, so re-running an hour or a backfill range never creates duplicates.
 
-**Feature view:** `weather_fv` v1 joins `weather_features` with labels `target_*`. Rows from the newest 24 h have no label, so they are used only for inference.
+| Feature group | Primary key / event time | Written | Contents |
+|---|---|---|---|
+| `raw_observations` v1 | `source`, `ts` | Every run | Each source's parsed values per hour (before fusion), out-of-range values nulled |
+| `weather_features` v1 | `ts` | Once per hour | Fused + imputed values, time features, lags (1, 3, 6, 24 h), rolling mean/std (3, 6, 24 h), rate of change, `imputed_flags`, window quality (`window_*`) |
+| `weather_targets` v1 | `ts` (feature hour) | 24 h later | `target_*` = observations at `ts + 24 h`, `target_imputed_flags` |
+| `ingestion_log` v1 | `run_id` / `run_hour` | Every run | Source status (categories only), rows written, window quality, write-to-read visibility latency |
+| `forecasts` v1 (**Forecast Ledger**) | `run_id`, `metric`, `target_ts` | M5 | Every forecast: run time, metric, horizon, value, model name/version, plus the shared graph state |
+| `alerts` v1 | `alert_id` | M5 | Metric, level, audience (public / sensitive / outdoor workers), message, rule id |
+| `weather_reports` v1 | `report_id` | M5 | News-style report text, model used, fallback flag |
+| `agent_call_log` v1 | `call_id` | M5 | Agent, prompt, response, latency (ms), status, model |
+| `agent_failure_log` v1 | `call_id` | M5 | Failed LLM calls: error type, message, fallback used |
+| `drift_log` v1 | `event_id` | M5 | Time, metric, drift type (data/model), score, threshold, action taken |
+
+**Why labels live in their own group.** A feature row the hourly run served with a complete window is never rewritten, so training sees exactly the features inference saw. Labels arrive 24 h later in `weather_targets`. A label is written only when its hour was observed, and each `target_*` value is blanked when any observation it depends on was imputed at the label hour (for example, the air source missed the hour while the weather source reported it). Otherwise a carried-forward value would become a label that equals the lag features and rewards persistence.
+
+**Feature view:** `weather_fv` v1 = `weather_features` (model features only) left-joined with `weather_targets` on `ts`; labels are the `target_*` columns. `window_complete`, `imputed_flags` and `target_imputed_flags` are helper columns, returned with the data but never model inputs. Rows without a label yet (newest 24 h) are used only for inference.
+
+**Schema validation.** Every frame is checked against its spec before writing: exact columns, fixed dtypes, non-null unique primary key, UTC whole-hour event times; a mismatch aborts the write. The `weather_features` columns are derived from `build_features()`.
+
+**Schema versioning.** Hopsworks fixes a group's schema per version, and served rows are never rewritten, so any change goes into a new version:
+- `SCHEMA_FINGERPRINTS` freezes the columns of every feature group, and the feature and label lists of `weather_fv`, per version.
+- `TRANSFORM_FINGERPRINTS` freezes the feature values `build_features()` produces from a fixed input, so a change in how features are computed is caught even when the columns stay the same.
+
+A change fails a test until the version is bumped and a new entry is added. Old entries stay.
 
 **Testing**
-- Schema tests: every frame written to a feature group matches its declared columns, types and primary key (no nulls in keys, no duplicate `ts`).
-- The Hopsworks client is mocked in unit tests; one integration test (skipped without `HOPSWORKS_API_KEY`) writes to and reads back from a `*_test` feature group.
+- Schemas equal the `build_features` output; a changed schema or changed feature values fail until the version is bumped; validation rejects bad frames.
+- `MemoryStore` (upsert semantics, optional write-to-read delay) stands in for Hopsworks in unit tests; the adapter is tested against a fake client (read retries, lookup errors, feature view deferral).
+
+**Hopsworks behaviour: checked vs assumed.** Checked against the hopsworks 5.2.5 client source: `insert` defaults to upsert, `write_options={"wait_for_job": ...}`, `get_feature_group` returns `None` for a missing group, `get_or_create_feature_group` returns an unsaved group, and the signatures of `Query.join`, `get_or_create_feature_view` and `login`. Assumed, and not yet run against a live project: that upserts on a Delta group replace changed values, that naive-UTC filters select the right hours, how long writes take to become readable, the use of helper columns from the joined group, and the cost of one materialisation job per insert (about 4 per hourly run). The integration test checks these once credentials exist.
+- One integration test (`RUN_HOPSWORKS_INTEGRATION=1`) writes to and reads back from `*_test` groups, re-inserts without duplicates, then deletes them.
 
 ---
 
 ## 4. Pipelines
 
-### 4.1 Feature pipeline: `pipelines/feature_pipeline.py` (hourly)
-Fetch → validate → fuse → impute → engineer → insert into `raw_observations` and `weather_features` → then run the agent graph.
+Both pipelines run the same transformation (`pipelines/core.py`): raw rows → fuse (fixed source priority) → impute → `build_features` → feature rows and label rows. They differ only in which hours they process.
 
-**Testing:** end-to-end run with mocked APIs and a mocked feature store; idempotency (running the same hour twice gives one row); a source outage still produces a row.
+### 4.1 Hourly ingestion: `python -m agentweather.cli ingest` (`feature-pipeline.yml`, minute 5 of every hour)
+The run at hour H serves the feature row for **F = H − 1**. Providers stamp readings with their measurement hour, so at H the current hour is often not observed yet, while a backfilled row always has its own hour. Serving H − 1 keeps live rows built from the same data as backfilled ones.
 
-### 4.2 Backfill: `pipelines/backfill.py` (one-off, manual dispatch)
-Uses the same transformation code as the hourly pipeline, run over a date range (target: ≥ 12 months). It creates the 24 h-shifted targets.
+1. Collect live sources; upsert their rows into `raw_observations`.
+2. Read the readable raw rows for the last 8 days and add this run's rows. A 7-day window covers every lag, rolling window and imputation chain; the extra day lets recent rows be repaired.
+3. Classify each hour with no readable raw row:
+   - **delayed:** a run logged writing it, or it is newer than any readable log and younger than `DELAY_GRACE_HOURS` (default 6)
+   - **missing:** genuinely no data
+4. Write the feature row for F (`window_complete = False` when its window has delayed hours), plus repairs among the 24 h before F:
+   - rows written incomplete that can now be computed completely
+   - rows no run wrote (an interrupted run), once they are older than the grace period and no readable log shows them written
 
-**Testing:** the backfill and the hourly pipeline produce identical features for the same hour; date chunking has no gaps or overlaps; the target shift is exactly 24 h, with no leakage.
+   Write labels for hours 24–48 h ago whose label hour is readable.
+5. Poll until every `(source, ts)` row this run wrote is readable (up to `VISIBILITY_TIMEOUT_SECONDS`) and record the latency.
+6. Write an `ingestion_log` row.
+
+A Feature Store read that fails is retried (3 attempts with backoff), then aborts the run. An empty result would look like missing data and could mark hours missing or rewrite rows. A run that dies part-way writes no log row, and later runs repair what it missed.
+
+**Testing:**
+- A re-run of the same hour gives one row per group.
+- A full source outage still writes an imputed row and logs the error.
+- Delayed hours mark the row incomplete, and a later run repairs it; genuinely missing hours do not.
+- Visibility latency is measured against the exact keys written, and timeouts are recorded.
+- A row lost to an interrupted run is written later, with the backfill's values.
+- A failed read aborts the run without writing anything.
+
+### 4.2 Backfill: `python -m agentweather.cli backfill --start … --end …` / `--fill-gaps`
+Fetches history in 30-day chunks up to the cutoff (now − 5 days; Open-Meteo's newest days are provisional) and builds features with 7 days of readable history before `start` as warm-up.
+- Rows the hourly run served with a complete window are never touched.
+- Rows an earlier backfill wrote are recomputed: the same data gives the same values, and a chunk whose API call failed gets repaired.
+- Hours of a chunk where a source failed are treated as unavailable: rows whose window contains them are written `window_complete = False`, and no labels are written for them, until a backfill succeeds.
+
+**Warm-up and the 5-day gap.** After go-live, the hours between the backfill cutoff and the first hourly run have no data. Hourly rows count them as missing (lag features need ~24 h of live data to fill in; long gaps stay missing and those rows drop out of training). Rows whose window is still uncertain are marked incomplete and repaired automatically. Once the gap is older than the cutoff (≥ 5 days after go-live), `backfill --fill-gaps` (or the workflow's `backfill-fill-gaps` option) fetches it. `check-gaps` lists every hour with no raw data, and each run logs `window_missing_hours`.
+
+**Testing:** backfill and hourly produce identical features and labels for the same hour, with and without gaps; features never change when future observations change; labels equal the observations exactly 24 h later and the newest 24 h have none; chunks have no gaps or overlaps and nothing past the cutoff is stored; repeated backfills create no duplicates and the same values; a failed chunk leaves rows incomplete and a re-run repairs them; gap filling leaves served rows untouched; labels from imputed observations are blanked.
 
 ### 4.3 Training pipeline: `pipelines/training_pipeline.py` (daily + on drift)
 - Read `weather_fv`; time-based split: train = all but the last 30 days, validation = last 30 days.
@@ -136,9 +181,8 @@ START → load_state → forecast_agent → alert_agent ─┬─ (new alert or 
 | Workflow | Trigger | Job |
 |---|---|---|
 | `ci.yml` | Push / PR to `dev`, `staging`, `main` | Ruff + pytest |
-| `feature-pipeline.yml` | `cron: '5 * * * *'` + manual | Ingest → features → agent graph |
+| `feature-pipeline.yml` | `cron: '5 * * * *'` + manual (`ingest`, `check-hopsworks`, `check-gaps`, `backfill-fill-gaps`) | Ingest → features → labels (agent graph added in M5) |
 | `training-pipeline.yml` | `cron: '30 2 * * *'`, `repository_dispatch: drift-detected`, manual | Train, evaluate, register |
-| `backfill.yml` | Manual (`workflow_dispatch` with date range) | Historical backfill |
 
 All secrets come from repository secrets. Actions are pinned to commit SHAs and each workflow gets least-privilege `permissions:`.
 
@@ -214,6 +258,6 @@ Scheduled workflows run on the default branch (`main`) only.
 
 ## 11. Inputs needed
 
-- City name + coordinates
+- City: Lahore, Pakistan (31.5204, 74.3587), set through `CITY_*` in `.env` / repository variables, never in code
 - `OPENWEATHER_API_KEY`, `AQICN_API_TOKEN`, `HOPSWORKS_API_KEY` + project name, `GROQ_API_KEY`
 - A fine-grained GitHub token (`GH_DISPATCH_TOKEN`, Actions: write) so the Drift Agent can trigger retraining

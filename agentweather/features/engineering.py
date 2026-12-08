@@ -5,7 +5,7 @@ import pandas as pd
 
 from agentweather.config import FORECAST_HORIZON_HOURS
 from agentweather.features.aqi import aqi_series
-from agentweather.features.schema import RAIN_THRESHOLD_MM, TS
+from agentweather.features.schema import QUALITY_COLS, RAIN_THRESHOLD_MM, TS
 
 # Base signals that get lag / rolling / rate-of-change features
 BASE_COLS = [
@@ -107,7 +107,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
 
     `aqi_aqicn` has no history; raw `wind_dir_deg` is replaced by its sin/cos
     (359° and 1° are neighbours); `aqi_calc` duplicates `aqi`."""
-    exclude = {TS, "imputed_flags", "aqi_aqicn", "wind_dir_deg", "aqi_calc"}
+    exclude = {TS, "imputed_flags", "aqi_aqicn", "wind_dir_deg", "aqi_calc", *QUALITY_COLS}
     return [
         c
         for c in df.columns
