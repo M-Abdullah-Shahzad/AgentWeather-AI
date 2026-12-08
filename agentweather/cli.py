@@ -77,9 +77,9 @@ def cmd_collect(s: Settings) -> int:
 
 
 def _store(s: Settings):
-    from agentweather.feature_store.store import HopsworksStore
+    from agentweather.feature_store.factory import open_store
 
-    return HopsworksStore(s)
+    return open_store(s)
 
 
 def print_report(report) -> None:
@@ -106,7 +106,9 @@ def print_report(report) -> None:
 
 
 def cmd_check_hopsworks(s: Settings) -> int:
-    for key, value in _store(s).check().items():
+    from agentweather.feature_store.store import HopsworksStore
+
+    for key, value in HopsworksStore(s).check().items():
         print(f"{key}: {value}")
     return 0
 

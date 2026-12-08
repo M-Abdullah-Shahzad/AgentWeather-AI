@@ -58,7 +58,20 @@ def conform(df: pd.DataFrame, spec: FeatureGroupSpec) -> pd.DataFrame:
     for col, kind in spec.columns:
         if kind == "timestamp":
             out[col] = pd.to_datetime(out[col], utc=True)
+        elif kind == "float":
+            # Backends may return all-null columns untyped
+            out[col] = pd.to_numeric(out[col]).astype("float64")
     return out.sort_values(list(spec.primary_key)).reset_index(drop=True)
+
+
+def upsert(existing: pd.DataFrame | None, df: pd.DataFrame, spec: FeatureGroupSpec) -> pd.DataFrame:
+    """Rows of `existing` replaced by `df` on the primary key (new keys appended)."""
+    frames = [f for f in (existing, df) if f is not None and not f.empty]
+    if not frames:
+        return df
+    combined = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+    key = list(spec.primary_key)
+    return combined.drop_duplicates(key, keep="last").reset_index(drop=True)
 
 
 def _between(df: pd.DataFrame, col: str, start, end) -> pd.DataFrame:
@@ -97,11 +110,7 @@ class MemoryStore:
         return len(df)
 
     def _upsert(self, spec: FeatureGroupSpec, df: pd.DataFrame) -> None:
-        existing = self.tables.get(spec.name)
-        frames = [f for f in (existing, df) if f is not None and not f.empty]
-        combined = pd.concat(frames, ignore_index=True) if frames else df
-        key = list(spec.primary_key)
-        self.tables[spec.name] = combined.drop_duplicates(key, keep="last").reset_index(drop=True)
+        self.tables[spec.name] = upsert(self.tables.get(spec.name), df, spec)
 
     def make_visible(self) -> None:
         for items in self.pending.values():

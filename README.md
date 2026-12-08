@@ -109,7 +109,9 @@ For GitHub Actions, add the same keys as **repository secrets**.
 
 Feature groups: `raw_observations`, `weather_features` (one row per hour; the run at hour H serves the row for H − 1), `weather_targets` (24 h-ahead labels, written 24 h later) and `ingestion_log`. They're joined in the feature view `weather_fv`. Backfill and hourly ingestion share one transformation, so training and live inference use identical feature definitions. Design and quality rules: [docs/PROJECT_PLAN.md §3–4](docs/PROJECT_PLAN.md).
 
-**1. Credentials.** In `.env` (local / Docker):
+**Backend.** `FEATURE_STORE_BACKEND=local` (the default) stores the feature groups as Parquet files under `LOCAL_DATA_DIR` (`data/` locally, a named volume in Docker). It needs no account, and Open-Meteo needs no key, so everything below works with only `CITY_*` set. Set `FEATURE_STORE_BACKEND=hopsworks` to use the managed Feature Store. The scheduled GitHub workflow always does.
+
+**1. Credentials** (optional for the local backend). In `.env` (local / Docker):
 
 | Variable | Where to get it |
 |---|---|

@@ -52,7 +52,15 @@ An `imputed_flags` bitmask column records which fields were filled.
 
 ## 3. Feature Store design (Hopsworks)
 
-Code: `agentweather/feature_store/` (specs, validation, Hopsworks adapter) and `agentweather/pipelines/` (backfill, hourly, quality). Feature groups are offline with upsert on the primary key, so re-running an hour or a backfill range never creates duplicates.
+Code: `agentweather/feature_store/` (specs, validation, backends) and `agentweather/pipelines/` (backfill, hourly, quality). Feature groups are offline with upsert on the primary key, so re-running an hour or a backfill range never creates duplicates.
+
+**Backends** (`FEATURE_STORE_BACKEND`, chosen in `feature_store/factory.py`):
+- **`hopsworks`:** the managed Feature Store. The scheduled GitHub workflow always uses it, because a runner's disk is discarded.
+- **`local`** (default): one Parquet file per feature group version under `LOCAL_DATA_DIR/feature_store`, with the same validation, upsert and range-read behaviour. It needs no account, so Docker Compose, training, the API and the dashboard run without Hopsworks credentials.
+  - Writes are single-writer: an exclusive lock file per group, then an atomic file replace, so readers never see a partial file.
+  - Writes are readable immediately, so the delayed-data logic is only exercised by Hopsworks and `MemoryStore` tests.
+
+**Sources without keys.** The live run always adds Open-Meteo weather and air quality, at lower priority than OpenWeather. It fills what OpenWeather lacks and keeps ingestion working with no API key. Each run re-fetches the previous 2 hours, so a missed run is filled by the next one.
 
 | Feature group | Primary key / event time | Written | Contents |
 |---|---|---|---|

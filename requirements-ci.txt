@@ -1,6 +1,7 @@
 # Lightweight set for CI lint + unit tests (heavy ML/infra libs are mocked or not imported by tests)
 numpy>=2.1
 pandas>=2.2,<3  # hopsworks requires pandas<3
+pyarrow>=17.0  # local Feature Store (Parquet)
 requests>=2.32
 tenacity>=9.0
 pydantic>=2.9

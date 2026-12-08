@@ -110,3 +110,32 @@ def test_missing_hopsworks_settings_give_a_clean_error(monkeypatch, capsys):
     monkeypatch.chdir("tests")  # no .env here
     assert cli.main(["check-hopsworks"]) == 2
     assert "HOPSWORKS_API_KEY and HOPSWORKS_PROJECT must be set" in capsys.readouterr().err
+
+
+def test_ingest_with_local_backend_writes_parquet(monkeypatch, tmp_path, capsys):
+    # End to end through the CLI: settings from the environment, the factory picks
+    # the local backend, and a second run of the same hour adds no rows.
+    from agentweather.feature_store.local import LocalStore
+    from agentweather.feature_store.schemas import RAW_OBSERVATIONS, WEATHER_FEATURES
+    from tests.pipeline_fakes import collection
+
+    monkeypatch.chdir(tmp_path)  # no .env here
+    monkeypatch.setenv("FEATURE_STORE_BACKEND", "local")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CITY_LAT", "31.5204")
+    monkeypatch.setenv("CITY_LON", "74.3587")
+    hour = pd.Timestamp("2026-03-10 12:00", tz="UTC")
+    from agentweather.pipelines import hourly
+
+    real = hourly.run_hourly
+
+    def fake_run(s, store):
+        return real(s, store, now=hour, collect=lambda s_, h: collection([hour]))
+
+    monkeypatch.setattr(hourly, "run_hourly", fake_run)
+    assert cli.main(["ingest"]) == 0
+    assert cli.main(["ingest"]) == 0
+    store = LocalStore(tmp_path / "data" / "feature_store")
+    assert len(store.read(RAW_OBSERVATIONS)) == 3
+    assert len(store.read(WEATHER_FEATURES)) == 1
+    assert "status=" in capsys.readouterr().out
