@@ -180,6 +180,26 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
         config.targets = tuple(args.targets.split(","))
     result = run_training(features, config)
     out = save_run(result, features, Path(s.local_data_dir) / "models" / "runs")
+    from agentweather.training.registry import open_model_registry
+
+    registry = open_model_registry(s, Path(s.local_data_dir) / "models")
+    for name, tr in result.results.items():
+        meta = __import__("json").loads(
+            (out / name / "metadata.json").read_text(encoding="utf-8")
+        )
+        metric = primary(tr.target)
+        score = tr.validation[tr.selected].overall[metric]
+        if hasattr(registry, "promote"):
+            decision = registry.promote(
+                name, tr.selected, metric, score, out, meta
+            )
+            if hasattr(decision, "to_dict"):
+                decision = decision.to_dict()
+            print(
+                f"registry {name}: "
+                f"{'promoted' if decision.get('promoted') else 'kept'} "
+                f"(score={score:.3f})"
+            )
     for name, tr in result.results.items():
         metric = primary(tr.target)
         value = tr.test[tr.selected].overall[metric]
