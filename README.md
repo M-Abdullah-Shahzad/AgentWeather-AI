@@ -105,6 +105,133 @@ GROQ_API_KEY=...
 
 For GitHub Actions, add the same keys as **repository secrets**.
 
+## 🗄️ Feature Store (Hopsworks)
+
+Feature groups: `raw_observations`, `weather_features` (one row per hour; the run at hour H serves the row for H − 1), `weather_targets` (24 h-ahead labels, written 24 h later) and `ingestion_log`. They're joined in the feature view `weather_fv`. Backfill and hourly ingestion share one transformation, so training and live inference use identical feature definitions. Design and quality rules: [docs/PROJECT_PLAN.md §3–4](docs/PROJECT_PLAN.md).
+
+**Backend.** `FEATURE_STORE_BACKEND=local` (the default) stores the feature groups as Parquet files under `LOCAL_DATA_DIR` (`data/` locally, a named volume in Docker). It needs no account, and Open-Meteo needs no key, so everything below works with only `CITY_*` set. Set `FEATURE_STORE_BACKEND=hopsworks` to use the managed Feature Store. The scheduled GitHub workflow always does.
+
+**1. Credentials** (optional for the local backend). In `.env` (local / Docker):
+
+| Variable | Where to get it |
+|---|---|
+| `HOPSWORKS_API_KEY` | Hopsworks → Account settings → API keys |
+| `HOPSWORKS_PROJECT` | Your Hopsworks project name |
+| `OPENWEATHER_API_KEY` | openweathermap.org (free plan) |
+| `AQICN_API_TOKEN` | aqicn.org/data-platform/token (optional) |
+| `CITY_NAME`, `CITY_LAT`, `CITY_LON` | `Lahore`, `31.5204`, `74.3587` |
+
+**2. Check the connection** (read-only):
+
+```powershell
+docker compose run --rm pipeline check-config
+docker compose run --rm pipeline check-hopsworks
+```
+
+**3. Backfill history, then ingest hourly:**
+
+```powershell
+docker compose run --rm pipeline backfill --start 2025-12-01 --end 2026-12-07   # stops 5 days ago
+docker compose run --rm pipeline ingest                                         # one hourly run
+docker compose run --rm pipeline check-gaps --days 30                           # hours with no data
+docker compose run --rm pipeline backfill --fill-gaps --days 30                 # close gaps older than 5 days
+```
+
+Without Docker, use `python -m agentweather.cli <command>` with the same arguments.
+
+**4. Schedule it.** `.github/workflows/feature-pipeline.yml` runs `ingest` at minute 5 of every hour, and has a manual run with `ingest`, `check-hopsworks`, `check-gaps` and `backfill-fill-gaps`. It needs these settings on the repository:
+
+```powershell
+gh secret set HOPSWORKS_API_KEY
+gh secret set OPENWEATHER_API_KEY
+gh secret set AQICN_API_TOKEN
+gh variable set HOPSWORKS_PROJECT --body "<your project>"
+gh variable set CITY_NAME --body "Lahore"
+gh variable set CITY_LAT --body "31.5204"
+gh variable set CITY_LON --body "74.3587"
+```
+
+Optional variables: `HOPSWORKS_HOST` (self-hosted clusters), `VISIBILITY_TIMEOUT_SECONDS` (default 300) and `DELAY_GRACE_HOURS` (default 6). Secrets are passed only to the steps that run the pipeline, not to the dependency install.
+
+GitHub runs scheduled workflows only from the default branch (`main`), so the hourly schedule starts when the workflow reaches `main`.
+
+**Warm-up after go-live.** The backfill stops 5 days ago, because Open-Meteo's newest days are provisional. The first live hours therefore follow a gap: lag features fill in after about 24 h, and rows whose window is uncertain are marked incomplete, then repaired automatically. After 5 days, run `backfill --fill-gaps` to close the gap. `check-gaps` and the `window_missing_hours` value in `ingestion_log` show what's still missing.
+
+**Not yet verified on a live Hopsworks project.** The client calls are checked against hopsworks 5.2.5, and the pipelines are tested against an in-memory store. The real write-to-read latency, the upsert behaviour on Delta groups, and the per-insert materialisation jobs on the free tier are checked by the integration test (`RUN_HOPSWORKS_INTEGRATION=1`). Run it once credentials exist, and set `DELAY_GRACE_HOURS` above the latency it reports.
+
+## 🐳 Docker
+
+Docker gives a reproducible environment for the pipeline code and the test suite. Hopsworks stays the managed Feature Store and GitHub Actions stays the scheduler, so there is no local database or cron container. The dashboard and agent services will be added to Compose when those components exist.
+
+| File | Purpose |
+|---|---|
+| `Dockerfile` | Multi-stage build: `runtime` (slim, non-root, no torch) and `test` (adds pytest + ruff) |
+| `docker-compose.yml` | `pipeline` service (one-shot CLI) and `test` service (profile `test`) |
+| `docker-compose.dev.yml` | Development override: mounts local source so edits apply without rebuilding |
+| `requirements-pipeline.txt` | Image dependencies: ingestion, features, Hopsworks client |
+| `.dockerignore` | Whitelist; `.env`, `.venv`, `.git` and data never enter the build |
+
+**Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL 2 backend on Windows) with Compose v2.24 or newer. Check with `docker compose version`.
+
+**Environment:** copy `.env.example` to `.env` and fill it in (`Copy-Item .env.example .env`). Compose passes it to containers at run time; it is never copied into an image.
+
+All commands below run from the repository root in Windows PowerShell:
+
+```powershell
+# Build
+docker compose build                       # pipeline image
+docker compose --profile test build        # pipeline + test images
+
+# Run
+docker compose run --rm pipeline check-config   # loaded settings (secrets shown only as set/unset)
+docker compose run --rm pipeline collect        # one live collection run, prints a summary
+
+# Tests (ruff + pytest inside the container)
+docker compose --profile test run --rm test
+
+# Development: use local source without rebuilding
+docker compose -f docker-compose.yml -f docker-compose.dev.yml run --rm pipeline collect
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile test run --rm test
+
+# Logs and cleanup
+docker compose logs pipeline               # logs of containers started with `up`
+docker compose down --remove-orphans       # stop and remove containers and network
+docker image rm agentweather-pipeline:local agentweather-test:local
+```
+
+`run --rm` prints output directly and removes the container afterwards. To keep a container for `docker compose logs`, use `docker compose up pipeline` instead.
+
+**Troubleshooting**
+
+| Symptom | Fix |
+|---|---|
+| `error during connect ... docker_engine` | Docker Desktop isn't running. Start it and wait for "Engine running". |
+| `CITY_LAT / CITY_LON are not set` | Fill `CITY_LAT` and `CITY_LON` in `.env`, or pass `-e CITY_LAT=... -e CITY_LON=...`. |
+| `env_file ... required` / unknown `path` key | Compose is older than v2.24. Update Docker Desktop. |
+| Code changes not picked up | Rebuild (`docker compose build`) or use the `docker-compose.dev.yml` override. |
+| `source openweather: error` | Check the key in `.env`. Error details are hidden on purpose because they can contain the request URL. |
+| Slow first build | `hopsworks[python]` pulls pyarrow and deltalake. Later builds reuse the cached layer. |
+
+## 🧪 Testing
+
+```bash
+ruff check .        # lint
+pytest              # unit tests
+pytest --cov=agentweather --cov-report=term-missing   # with coverage
+docker compose --profile test run --rm test           # same checks inside Docker
+```
+
+| Part | What is tested |
+|---|---|
+| Ingestion | API payload parsers (incl. missing keys and error responses), retry behaviour |
+| Features | EPA AQI breakpoints, source fusion priority, imputation rules, lag/rolling features, 24 h target shift (no leakage) |
+| Feature Store | Feature-group schemas, idempotent hourly writes, backfill/live parity |
+| Training | Time-based split, metrics, each model vs baseline, registry promotion gate |
+| Agents | Alert rule tables, LLM fallback chain, graph routing, drift triggers |
+| Dashboard | Streamlit `AppTest` for every tab |
+
+**Quality gates:** a `pre-push` Git hook blocks pushes when lint or tests fail. Branch protection on `dev`, `staging` and `main` blocks merging until the CI `lint-test` check passes.
+
 ## 🗂️ Project Structure
 
 ```
@@ -112,12 +239,12 @@ AgentWeather-AI/
 ├── agentweather/            # Core Python package
 │   ├── ingestion/           # OpenWeather, AQICN, Open-Meteo clients
 │   ├── features/            # Fusion, imputation, feature engineering
-│   ├── feature_store/       # Hopsworks feature groups & views
+│   ├── feature_store/       # Feature group specs, validation, Hopsworks adapter
+│   ├── pipelines/           # Backfill, hourly ingestion, data quality
 │   ├── training/            # Baseline, SARIMAX, Ridge/RF, LSTM, evaluation
 │   ├── agents/              # LangGraph graph + four agents + LLM fallbacks
 │   ├── monitoring/          # Drift detection & logging
 │   └── config.py            # Settings loaded from .env
-├── pipelines/               # Entry points: feature, backfill, training, agents
 ├── dashboard/               # Streamlit app
 ├── notebooks/               # EDA
 ├── tests/                   # Unit tests

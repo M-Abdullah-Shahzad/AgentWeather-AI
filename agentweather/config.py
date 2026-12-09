@@ -1,7 +1,9 @@
 """Central settings, loaded from environment variables / .env."""
 
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The six forecast targets. Precipitation has two outputs (amount + probability),
@@ -21,20 +23,34 @@ FORECAST_HORIZON_HOURS = 24
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    """Credentials are `SecretStr`: they print as `**********` and must be read with
+    `.get_secret_value()`. Blank values in `.env` (e.g. `CITY_LAT=`) count as unset."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
     city_name: str = ""
     city_lat: float | None = None
     city_lon: float | None = None
     timezone: str = "UTC"
 
-    openweather_api_key: str = ""
-    aqicn_api_token: str = ""
+    openweather_api_key: SecretStr = SecretStr("")
+    aqicn_api_token: SecretStr = SecretStr("")
 
-    hopsworks_api_key: str = ""
+    # "local": Parquet files under LOCAL_DATA_DIR (no account needed); "hopsworks": the
+    # managed Feature Store and Model Registry (needs HOPSWORKS_API_KEY / _PROJECT).
+    feature_store_backend: Literal["local", "hopsworks"] = "local"
+    local_data_dir: str = "data"
+
+    hopsworks_api_key: SecretStr = SecretStr("")
     hopsworks_project: str = ""
+    hopsworks_host: str = ""  # blank = Hopsworks Serverless (the client's default host)
+    # How long an hourly run waits to see its own raw rows readable in Hopsworks.
+    visibility_timeout_seconds: int = 300
+    # Absent raw hours newer than this, with no readable log row, count as delayed
+    # (not missing). Keep it above the usual write-to-read delay.
+    delay_grace_hours: int = 6
 
-    groq_api_key: str = ""
+    groq_api_key: SecretStr = SecretStr("")
     llm_model: str = "llama-3.3-70b-versatile"
     llm_fallback_model: str = "llama-3.1-8b-instant"
     llm_timeout_seconds: int = 30
@@ -42,7 +58,7 @@ class Settings(BaseSettings):
     data_drift_psi_threshold: float = 0.2
     model_drift_ratio_threshold: float = 1.5
 
-    gh_dispatch_token: str = ""
+    gh_dispatch_token: SecretStr = SecretStr("")
     gh_repository: str = "M-Abdullah-Shahzad/AgentWeather-AI"
 
 
