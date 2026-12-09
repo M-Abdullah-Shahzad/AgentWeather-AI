@@ -2,6 +2,9 @@
 numpy>=2.1
 pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0  # local Feature Store (Parquet)
+scikit-learn>=1.5
+statsmodels>=0.14
+joblib>=1.4
 requests>=2.32
 tenacity>=9.0
 pydantic>=2.9

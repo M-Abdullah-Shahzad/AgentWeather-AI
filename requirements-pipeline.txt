@@ -10,3 +10,8 @@ python-dotenv>=1.0
 pydantic>=2.9
 pydantic-settings>=2.5
 hopsworks[python]>=4.2
+# Training (python -m agentweather.cli train). torch is optional: without it the LSTM
+# family is skipped and the report says so.
+scikit-learn>=1.5
+statsmodels>=0.14
+joblib>=1.4
