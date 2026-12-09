@@ -136,11 +136,59 @@ Fetches history in 30-day chunks up to the cutoff (now − 5 days; Open-Meteo's 
 
 **Testing:** backfill and hourly produce identical features and labels for the same hour, with and without gaps; features never change when future observations change; labels equal the observations exactly 24 h later and the newest 24 h have none; chunks have no gaps or overlaps and nothing past the cutoff is stored; repeated backfills create no duplicates and the same values; a failed chunk leaves rows incomplete and a re-run repairs them; gap filling leaves served rows untouched; labels from imputed observations are blanked.
 
-### 4.3 Training pipeline: `pipelines/training_pipeline.py` (daily + on drift)
-- Read `weather_fv`; time-based split: train = all but the last 30 days, validation = last 30 days.
-- Models per target:
-  | Family | Model |
-  |---|---|
+### 4.3 Training pipeline: `python -m agentweather.cli train` (`agentweather/training/`)
+Every model forecasts **h = 1..24 hours** ahead from an origin hour t, using only what is known at t.
+
+**Labels.** Labels for horizon h are the observed values at t + h from `weather_features`. For h = 24 they equal the `weather_targets` labels (a test checks this). A label is missing when any input it depends on was imputed at t + h, using the same rule as `core.TARGET_INPUT_BITS`.
+
+**Splits.**
+- Chronological: train | validation (60 days) | test (60 days).
+- With an **embargo**: an origin belongs to a period only if all 24 of its labels fall inside it.
+- Origins must have a complete window and every feature present (`select_training_rows` rules).
+
+**Models (per target):**
+
+| Family | Models | Notes |
+|---|---|---|
+| Baselines | persistence, seasonal persistence (same hour yesterday), climatology (month × hour of day) | Every model must beat these. A baseline is selected if nothing does |
+| Statistical | SARIMAX, daily seasonality as Fourier terms | ADF test picks d, AIC picks (p, q); NaNs for imputed hours. Not used for precipitation (zero-inflated), rain probability or wind direction |
+| Machine learning | Ridge / logistic, Random Forest, HistGradientBoosting (scikit-learn) | One model per output covers all horizons (horizon and forecast-hour inputs, plus "same hour yesterday" per signal) |
+| Deep learning | LSTM (PyTorch, CPU, optional) | 48 h sequences → 24 outputs; competes like any family |
+
+**Machine learning details:**
+- Regression outputs are learned as the change from the same hour yesterday (trees can't extrapolate to unseen levels).
+- Feature selection is fitted on training rows only: constant and near-duplicate (|r| > 0.98) columns are dropped.
+- Hyper-parameters are tuned on validation.
+
+**Selection and testing:**
+1. Each family is tuned on validation.
+2. The target's model is the one with the best validation score on its primary metric (RMSE, Brier score or angular MAE).
+3. Every family is then scored on the test period walk-forward: refit before each of 2 folds on all data up to it. The test period is never used for a choice.
+4. The selected configuration is refit on all data and saved.
+
+**Metrics:**
+- RMSE, MAE and R² for every regression target.
+- MAPE only for AQI and humidity, which stay far from zero.
+- Brier score, ROC AUC and accuracy for rain probability.
+- Angular MAE for wind direction.
+- Each is reported overall, per horizon (1, 6, 12, 24 h), and as skill relative to persistence.
+
+**Artifacts:** `LOCAL_DATA_DIR/models/runs/<run_id>/`, containing:
+- per target: `model.joblib` and `metadata.json` (params, metrics, training window, data hash, code commit, library versions, and the feature contract with the schema and transform fingerprints)
+- `report.json` and `report.md`
+
+**Testing:**
+- Labels match `weather_targets`; imputed label hours are masked.
+- Splits are chronological with the embargo; incomplete windows are never origins.
+- **No model sees the future:** predictions are unchanged when later rows change. This is checked for every family and verified to catch a deliberately leaky model.
+- Fitting uses no labels outside the training period.
+- Metrics match hand-computed values; angular error wraps at north.
+- Baselines do what they claim; learned models beat persistence on a daily cycle.
+- Outputs stay in physical ranges; training is reproducible.
+- A baseline is selected, with a note, when nothing beats it.
+- Saved models reload and predict identically.
+
+---|---|
   | Baseline | Persistence (value 24 h ago) |
   | Statistical | SARIMAX (daily seasonality, exogenous time features) |
   | Classical ML | Ridge and Random Forest |
@@ -240,14 +288,17 @@ Scheduled workflows run on the default branch (`main`) only.
 | # | Branch | Deliverable | Testing (must pass before merge) |
 |---|---|---|---|
 | M0 | `feature/setup` | Repo, environment, plan, README, diagrams ✅ | Config tests, lint |
-| M1 | `feature/ingestion` | API clients, fusion, imputation, feature engineering | Parser, AQI, fusion, imputation, feature/target tests + real-data smoke run |
-| M2 | `feature/feature-store` | Hopsworks feature groups, hourly pipeline, backfill | Schema tests, mocked pipeline run, idempotency, backfill/live parity |
-| M3 | `feature/eda` | EDA notebook + findings for the report | Notebook executes top to bottom in CI |
-| M4 | `feature/training` | Baseline, SARIMAX, Ridge/RF, LSTM, evaluation, registry gate, SHAP | Split, metric, per-model and registry-gate tests |
-| M5 | `feature/agents` | LangGraph graph, four agents, LLM fallbacks, all logs | Alert-rule tables, fallback chain, routing, drift trigger |
-| M6 | `feature/cicd` | GitHub Actions workflows, drift → training dispatch | Workflow lint (actionlint), dry-run via `workflow_dispatch` |
-| M7 | `feature/dashboard` | Streamlit app, deployed publicly | `AppTest` per tab with fixture data |
-| M8 | `docs/report` | Final report: data sources, imputation, models, issues and fixes, agent performance | Links and figures checked |
+| M1 | `feature/ingestion` | API clients, fusion, imputation, feature engineering ✅ | Parser, AQI, fusion, imputation, feature/target tests + real-data smoke run |
+| M2 | `feature/feature-store` (+ `feature/local-backend`) | Feature groups, hourly pipeline, backfill, local backend ✅ | Schema tests, mocked pipeline run, idempotency, backfill/live parity |
+| M3 | `feature/training` | Baselines, SARIMAX, Ridge/RF/GBM, LSTM, walk-forward evaluation, artifacts | Label, split, leakage, metric, model and pipeline tests |
+| M4 | `feature/registry` | Model registry (local + Hopsworks), champion gate, inference service | Registry gate, compatibility and loading tests |
+| M5 | `feature/monitoring` | SHAP explanations, data/prediction drift, staleness, source health | Explanation, drift and monitoring tests |
+| M6 | `feature/agents` | LangGraph multi-agent assistant with Groq and deterministic fallbacks | Routing, failure, fallback and no-fabrication tests |
+| M7 | `feature/api` | FastAPI backend | Endpoint success/failure tests |
+| M8 | `feature/dashboard` | Streamlit dashboard | `AppTest` per page with fixture data |
+| M9 | `feature/automation` | Scheduled ingestion, retraining, registry updates, security checks | Workflow tests, dry runs |
+| M10 | `feature/deployment` | Docker Compose services (API, dashboard, pipeline) | Compose up, health checks |
+| M11 | `docs/release` | End-to-end verification and final documentation | Full-flow checks |
 
 ---
 

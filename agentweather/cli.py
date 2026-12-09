@@ -7,6 +7,7 @@
     python -m agentweather.cli backfill --start 2025-12-01 --end 2026-12-01
     python -m agentweather.cli backfill --fill-gaps --days 30
     python -m agentweather.cli check-gaps --days 30    # read-only: hours with no raw data
+    python -m agentweather.cli train [--fast]          # tune, select, evaluate, save models
 
 Output never contains credential values or raw source error messages (which can
 include request URLs); source status is reduced to its category.
@@ -160,6 +161,33 @@ def cmd_check_gaps(s: Settings, days: int) -> int:
     return 0
 
 
+def cmd_train(s: Settings, args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from agentweather.feature_store.schemas import WEATHER_FEATURES
+    from agentweather.training.artifacts import save_run
+    from agentweather.training.metrics import primary
+    from agentweather.training.pipeline import TrainConfig, run_training
+
+    logging.getLogger("agentweather.training").setLevel(logging.INFO)
+    features = _store(s).read(WEATHER_FEATURES)
+    if args.days:
+        start = pd.Timestamp.now(tz="UTC") - pd.Timedelta(args.days, unit="D")
+        features = features[features["ts"] >= start]
+    print(f"training on {len(features)} feature rows")
+    config = TrainConfig(fast=args.fast, sarimax=not args.no_sarimax, lstm=not args.no_lstm)
+    if args.targets:
+        config.targets = tuple(args.targets.split(","))
+    result = run_training(features, config)
+    out = save_run(result, features, Path(s.local_data_dir) / "models" / "runs")
+    for name, tr in result.results.items():
+        metric = primary(tr.target)
+        value = tr.test[tr.selected].overall[metric]
+        print(f"{name}: {tr.selected} (test {metric}={value:.3f})")
+    print(f"artifacts: {out}")
+    return 0
+
+
 def _date(text: str) -> date:
     return date.fromisoformat(text)
 
@@ -178,6 +206,12 @@ def build_parser() -> argparse.ArgumentParser:
     bf.add_argument("--days", type=int, default=30)
     gaps = sub.add_parser("check-gaps")
     gaps.add_argument("--days", type=int, default=30)
+    tr = sub.add_parser("train")
+    tr.add_argument("--fast", action="store_true", help="small grids (smoke runs)")
+    tr.add_argument("--targets", help="comma-separated subset, e.g. aqi,temperature_c")
+    tr.add_argument("--days", type=int, help="only the most recent N days of history")
+    tr.add_argument("--no-sarimax", action="store_true")
+    tr.add_argument("--no-lstm", action="store_true")
     return parser
 
 
@@ -198,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         "ingest": lambda: cmd_ingest(s),
         "backfill": lambda: cmd_backfill(s, args),
         "check-gaps": lambda: cmd_check_gaps(s, args.days),
+        "train": lambda: cmd_train(s, args),
     }
     try:
         return commands[args.command]()

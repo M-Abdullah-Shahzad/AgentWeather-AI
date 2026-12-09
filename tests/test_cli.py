@@ -139,3 +139,25 @@ def test_ingest_with_local_backend_writes_parquet(monkeypatch, tmp_path, capsys)
     assert len(store.read(RAW_OBSERVATIONS)) == 3
     assert len(store.read(WEATHER_FEATURES)) == 1
     assert "status=" in capsys.readouterr().out
+
+
+def test_train_reads_the_store_and_writes_artifacts(monkeypatch, tmp_path, capsys):
+    import pytest
+
+    pytest.importorskip("sklearn")
+    from agentweather.feature_store.local import LocalStore
+    from agentweather.feature_store.schemas import WEATHER_FEATURES
+    from tests.training_fakes import synthetic_features
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path / "data"))
+    LocalStore(tmp_path / "data" / "feature_store").insert(
+        WEATHER_FEATURES, synthetic_features(days=150)
+    )
+    args = ["train", "--fast", "--no-sarimax", "--no-lstm", "--targets", "temperature_c"]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "training on 3600 feature rows" in out
+    assert "temperature_c: " in out and "test rmse=" in out
+    runs = list((tmp_path / "data" / "models" / "runs").iterdir())
+    assert len(runs) == 1 and (runs[0] / "temperature_c" / "model.joblib").exists()
