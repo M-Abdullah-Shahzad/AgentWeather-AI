@@ -5,6 +5,7 @@ pyarrow>=17.0  # local Feature Store (Parquet)
 scikit-learn>=1.5
 statsmodels>=0.14
 joblib>=1.4
+shap>=0.46
 requests>=2.32
 tenacity>=9.0
 pydantic>=2.9

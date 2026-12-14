@@ -1,3 +1,5 @@
+import json
+
 import pandas as pd
 
 from agentweather import cli
@@ -161,3 +163,7 @@ def test_train_reads_the_store_and_writes_artifacts(monkeypatch, tmp_path, capsy
     assert "temperature_c: " in out and "test rmse=" in out
     runs = list((tmp_path / "data" / "models" / "runs").iterdir())
     assert len(runs) == 1 and (runs[0] / "temperature_c" / "model.joblib").exists()
+    metadata = json.loads((runs[0] / "temperature_c" / "metadata.json").read_text())
+    if metadata["family"] == "machine_learning":
+        assert (runs[0] / "temperature_c" / "explanation.json").exists()
+    assert (tmp_path / "data" / "models" / "registry.json").exists()
