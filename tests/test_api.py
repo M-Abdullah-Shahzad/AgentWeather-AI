@@ -49,8 +49,8 @@ def test_forecast_filters_to_latest_per_metric_and_time(api):
                     "shared_state": "{}",
                 }
                 for run_id, value, forecast_at in (
-                    ("older", 20.0, target - pd.Timedelta(hours=2)),
-                    ("newer", 22.0, target - pd.Timedelta(hours=1)),
+                    ("older", 20.0, target - pd.Timedelta(2, unit="h")),
+                    ("newer", 22.0, target - pd.Timedelta(1, unit="h")),
                 )
             ]
         ),
@@ -113,7 +113,7 @@ def test_alerts_filter_and_report_latest(api):
                 }
                 for report_id, created in (
                     ("first", created_at),
-                    ("latest", created_at + pd.Timedelta(hours=1)),
+                    ("latest", created_at + pd.Timedelta(1, unit="h")),
                 )
             ]
         ),
