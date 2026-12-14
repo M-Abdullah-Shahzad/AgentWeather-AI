@@ -9,31 +9,26 @@ GitHub Actions, and Docker Compose.
 The repository is not promoted to `staging` or `main` until the remaining external
 checks below are complete.
 
-## Verified locally
+## Verified locally (14 December 2026)
 
-- Keyless live Open-Meteo weather, UV, and air-quality ingestion completed
-  successfully. OpenWeather and AQICN were skipped because their keys are unset.
-- The latest ingestion wrote 7 raw observations, 2 feature rows, and 6 target
-  rows. Its feature window reported 160 missing historical hours; the latest
-  feature row was complete.
-- A training run on 25,631 stored feature rows produced models for all eight
-  forecast outputs, validation-gated local champions, a report, and SHAP
-  explanations for supported tabular models.
-- The LangGraph run loaded those champions and persisted 192 forecasts, 6
-  alerts, a weather report, and 54 drift records. All 14 LLM attempts failed
-  with `NotFoundError` and were written to the call and failure logs; deterministic
-  report/alert fallbacks were used.
-- FastAPI `TestClient` returned 200 for `/health`, `/ready`, forecasts, alerts,
-  latest report, drift, agent calls, and agent failures. It returned all 192
-  persisted forecast rows across eight metrics.
-- All six Streamlit pages rendered through `AppTest` using the actual local
-  FastAPI responses and local Feature Store/model artifacts.
-- Ruff passes for the workspace. The complete pytest suite passes: 230 passed,
-  1 skipped; coverage is 88%.
-- Workflow safety tests verify secret scoping, no expression injection in shell
-  scripts, and full-SHA action pins.
-- Docker Compose configuration validation passes for the base and development
-  overrides.
+- Live OpenWeather, AQICN and Open-Meteo ingestion succeeded with real keys. OpenWeather
+  One Call UV returned no data; Open-Meteo supplies UV instead.
+- On a copy of the local store with a 6-day gap, one run recovered 182 of 182 missing hours
+  and rewrote 22 feature rows. No hour was missing from the window afterwards.
+- The agent graph then wrote 192 forecasts starting at the current hour and 3 alerts. A
+  second run an hour later repeated none of them. The language model was stubbed to fail,
+  so the report and alerts used the standard templates.
+- A read-only Hopsworks login succeeded. The project has no feature groups yet.
+- All seven dashboard pages were opened in Chrome against that store.
+- The champions used above come from an earlier fast training run without SARIMAX or LSTM.
+
+## Testing
+
+- `ruff check .` and `pytest` pass. The only skipped test is the live Hopsworks integration
+  test, which needs `RUN_HOPSWORKS_INTEGRATION=1`.
+- Every fixed defect has a regression test.
+- Workflow tests verify secret scoping, no expression injection in shell scripts, and
+  full-SHA action pins.
 
 ## Security dependency status
 
@@ -65,18 +60,15 @@ also independently resolves the same vulnerable `fsspec`.
 
 ## External blockers
 
-The following cannot be asserted complete without credentials or infrastructure:
+The following are not verified yet:
 
-- Live Hopsworks project connection and real upsert/read latency.
-- Live Hopsworks model registry promotion.
-- Live OpenWeather and AQICN calls.
-- Groq text generation: the configured model IDs are not accessible to the
-  current account, and the other currently listed models may incur charges.
-  No paid model was selected or called.
-- A credentialed Hopsworks forecast → agent graph → API → dashboard flow. The
-  local end-to-end flow was verified using the Parquet Feature Store.
-- Public dashboard deployment and deployed URL.
-- Credentialed GitHub Actions scheduled workflow execution.
+- Hopsworks writes, read latency and model registry promotion.
+- Groq text generation. The earlier default models were retired; the defaults are now
+  `openai/gpt-oss-120b` and `openai/gpt-oss-20b`, which the account lists but which have
+  not been called.
+- The scheduled workflows, including the CPU Torch install for LSTM training.
+- The Docker image built from the current code.
+- Public dashboard deployment and URL.
 
 The Docker CI job on PR #15 successfully built and tested the image, validated
 Compose, ran the pipeline smoke test, and checked that the image runs as
@@ -89,8 +81,8 @@ verification.
 1. Keep PR #15 unmerged until the runtime and pipeline audits are clean. Use
    Hopsworks only after its package metadata supports patched `fsspec`, or replace
    it with an independently supported and tested integration.
-2. Obtain a Groq model entitlement compatible with the configured model IDs, or
-   explicitly authorize a currently available paid model.
+2. Set the new Groq model IDs in `.env` and the repository variables, then confirm one run
+   writes its report with a language model.
 3. Configure repository secrets and variables for live ingestion and training.
 4. Run the live Hopsworks integration test with
    `RUN_HOPSWORKS_INTEGRATION=1`.

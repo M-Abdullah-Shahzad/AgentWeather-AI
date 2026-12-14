@@ -40,7 +40,7 @@ AgentWeather forecasts **six weather and air-quality metrics** for one city over
 - **LLM fallbacks:** primary model → backup model → deterministic template, so the system still produces output when the LLM is unavailable.
 - **Full observability:** forecast ledger, LLM call log, failure log and drift log, all stored in the Feature Store.
 - **Explainability:** SHAP explanations for each forecast, shown on the dashboard.
-- **Monitoring:** PSI/KS data drift, matured-forecast model drift, source freshness, missingness and physical-range checks.
+- **Monitoring:** seasonal PSI data drift, matured-forecast model drift, source freshness, missingness and physical-range checks.
 
 ## 🏗️ Architecture
 
@@ -64,7 +64,7 @@ AgentWeather forecasts **six weather and air-quality metrics** for one city over
 |---|---|---|
 | **Forecast Agent** | Hourly, after ingestion | Loads the latest features and best models, produces the 24 h forecast for every metric, writes it to the Forecast Ledger |
 | **Alert Agent** | Every run | Applies fixed hazard rules to all six metrics and writes alerts for the **general public**, **sensitive groups** and **outdoor workers** |
-| **Weather Report Agent** | Daily, and after any new alert | Writes one news-style weather report from the forecasts and alerts |
+| **Weather Report Agent** | Daily from 06:00 local time, and after any new alert | Writes one news-style weather report from the forecasts and alerts |
 | **Drift Agent** | Every run | Checks **data drift** (live features vs training features) and **model drift** (recent error vs validation error); above the threshold it logs the event, alerts the team and dispatches a retraining run |
 
 Run the graph after ingestion with `python -m agentweather.cli agent-run`. It writes
@@ -73,30 +73,35 @@ LLM attempt/failure logs, drift events, and the shared graph state to the config
 Feature Store. The deterministic alert/report templates remain available if both Groq
 models fail or no Groq key is configured.
 
+- **No stale forecasts:** the run stops if the newest feature row is older than
+  `MAX_FEATURE_AGE_HOURS`.
+- **No repeated alerts:** a hazard is announced when it appears, and again
+  after `ALERT_REPEAT_HOURS` if it is still forecast. The daily report is written once,
+  from 06:00 local time.
+- **Drift:** live data is compared with the same season in the history. Retraining is
+  requested when `DATA_DRIFT_RETRAIN_SIGNALS` signals drift together or one model's error
+  passes its limit, at most once per `RETRAIN_COOLDOWN_HOURS`.
+
 ## 📊 Dashboard
 
-- Run the dashboard locally with `streamlit run dashboard/app.py` after starting
-  the API. Set `AGENTWEATHER_API_URL` when the API is not at `127.0.0.1:8000`.
-- 24-hour charts and latest values for all forecast outputs, plus the weather report
-- **Agent Activity** panel with live alerts by audience
-- Exploratory data analysis for every metric
-- SHAP explanations and grounded weather chat (Groq is optional; deterministic
-  stored-data answers are used when it is unavailable)
-- Drift events, training metrics, provider latency and failed agent calls
+```bash
+streamlit run dashboard/app.py
+```
 
-## HTTP API
+The dashboard reads the configured Feature Store directly. To read through the HTTP API
+instead (as Docker Compose does), set `AGENTWEATHER_API_URL`.
 
-The FastAPI service reads the persisted forecast and monitoring ledgers from the
-configured Feature Store. Start it with
-`uvicorn agentweather.api.app:app --host 0.0.0.0 --port 8000`. `/health` is a
-liveness check; `/ready` checks Feature Store availability. The versioned read
-endpoints are `/api/v1/forecasts`,
-`/api/v1/alerts`, `/api/v1/reports/latest`, and `/api/v1/monitoring/drift`.
-Agent activity is available at `/api/v1/agents/calls` and
-`/api/v1/agents/failures`. Forecast, alert, activity, and drift queries accept
-optional filters and time bounds; result limits are capped at 1,000. Agent runs
-remain under pipeline scheduling rather than being triggered by an unauthenticated
-HTTP request.
+| Page | Shows |
+|---|---|
+| Forecast | Current hour and next 24 hours for every measure, weather report, active alerts |
+| Alerts and agents | Active hazards by audience, alert history, every AI call with its result and latency |
+| Assistant | Questions answered only from the saved forecast, alerts and report |
+| History | Daily averages, typical day, distribution and correlations for any measure |
+| Why this forecast | SHAP influences behind the 24-hour-ahead forecast |
+| Model quality | Selected models, model comparison and improvement across training runs |
+| Drift | Data and model drift, and retraining requests |
+
+Times use `TIMEZONE` from `.env`. Light and dark themes are in `.streamlit/config.toml`.
 
 ## 🚀 Quick Start
 
@@ -181,6 +186,8 @@ GitHub runs scheduled workflows only from the default branch (`main`), so the ho
 
 **Not yet verified on a live Hopsworks project.** The client calls are checked against hopsworks 5.2.5, and the pipelines are tested against an in-memory store. The real write-to-read latency, the upsert behaviour on Delta groups, and the per-insert materialisation jobs on the free tier are checked by the integration test (`RUN_HOPSWORKS_INTEGRATION=1`). Run it once credentials exist, and set `DELAY_GRACE_HOURS` above the latency it reports.
 
+**After an outage.** The next hourly run fetches the missing hours of the last 8 days from Open-Meteo and rewrites the last 24 hours of features, so forecasts continue at once. Older feature rows stay missing until `backfill --fill-gaps` runs.
+
 ## HTTP API
 
 The FastAPI service reads forecasts and monitoring records from the configured
@@ -193,6 +200,7 @@ uvicorn agentweather.api.app:app --host 127.0.0.1 --port 8000
 `/health` is a liveness check; `/ready` checks Feature Store access. The read
 endpoints are `/api/v1/forecasts`, `/api/v1/alerts`,
 `/api/v1/reports/latest`, `/api/v1/monitoring/drift`,
+`/api/v1/models/evaluations`, `/api/v1/models/explanations`,
 `/api/v1/agents/calls`, and `/api/v1/agents/failures`. List endpoints support
 documented filters, time bounds, and a maximum `limit` of 1,000. Interactive
 API documentation is available at `/docs`.
@@ -224,7 +232,7 @@ deploy this pipeline image while that finding remains.
 | `Dockerfile` | Multi-stage build: `runtime` (slim, non-root) and `test` (adds pytest + ruff) |
 | `docker-compose.yml` | `api`, `dashboard`, one-shot `pipeline`, and `test` (profile `test`) services |
 | `docker-compose.dev.yml` | Development override: mounts local source so edits apply without rebuilding |
-| `requirements-pipeline.txt`, `requirements-service.txt` | Image dependencies; Torch is omitted, so Docker training skips the optional LSTM family |
+| `requirements-pipeline.txt`, `requirements-service.txt` | Image dependencies; Torch is omitted, so Docker training skips the optional LSTM family. Scheduled pipelines install `requirements-training.txt`, which adds CPU Torch |
 | `.dockerignore` | Whitelist; `.env`, `.venv`, `.git` and data never enter the build |
 
 **Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL 2 backend on Windows) with Compose v2.24 or newer. Check with `docker compose version`.
@@ -292,7 +300,8 @@ docker compose --profile test run --rm test           # same checks inside Docke
 | Feature Store | Feature-group schemas, idempotent hourly writes, backfill/live parity |
 | Training | Time-based split, metrics, each model vs baseline, registry promotion gate |
 | Agents | Alert rule tables, LLM fallback chain, graph routing, drift triggers |
-| Dashboard | Streamlit `AppTest` for every tab |
+| Pipelines | Outage recovery, interrupted runs, delayed data |
+| Dashboard | Streamlit `AppTest` for every page: with data, without data, and with the store unavailable |
 
 **Quality gates:** a `pre-push` Git hook blocks pushes when lint or tests fail. Branch protection on `dev`, `staging` and `main` blocks merging until the CI `lint-test` check passes.
 

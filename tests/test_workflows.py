@@ -66,3 +66,10 @@ def test_all_workflow_actions_are_pinned_to_full_commit_shas():
                     workflow.name,
                     line,
                 )
+
+
+def test_scheduled_pipelines_install_torch_for_the_lstm_family():
+    root = WORKFLOW.parents[2]
+    for workflow in (WORKFLOW, TRAINING_WORKFLOW):
+        assert "pip install -r requirements-training.txt" in workflow.read_text(encoding="utf-8")
+    assert re.search(r"^torch", (root / "requirements-training.txt").read_text(), re.M)

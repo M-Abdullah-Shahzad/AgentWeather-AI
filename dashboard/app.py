@@ -1,45 +1,52 @@
-"""AgentWeather Streamlit dashboard entry point."""
+"""AgentWeather dashboard entry point: page frame and navigation."""
+
+import sys
+from pathlib import Path
 
 import streamlit as st
 
-from dashboard.views import (
-    render_agent_activity,
-    render_assistant,
-    render_eda,
-    render_explainability,
-    render_forecast,
-    render_monitoring,
-)
+# Hosts such as Streamlit Community Cloud run this file without installing the project
+ROOT = str(Path(__file__).resolve().parents[1])
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from dashboard import ui  # noqa: E402
 
 st.set_page_config(
     page_title="AgentWeather",
-    page_icon="🌦️",
+    page_icon=":material/partly_cloudy_day:",
     layout="wide",
 )
 
-st.title("AgentWeather", anchor=False)
-st.caption("24-hour weather and air-quality intelligence")
-
-page = st.segmented_control(
-    "Dashboard section",
-    [
-        "Forecast",
-        "Agent activity",
-        "EDA",
-        "Explainability",
-        "Monitoring",
-        "Assistant",
+PAGES = {
+    "Weather": [
+        ("forecast", "Forecast", "thermostat"),
+        ("alerts", "Alerts and agents", "notifications_active"),
+        ("assistant", "Assistant", "forum"),
     ],
-    default="Forecast",
-    key="dashboard_page",
-)
-
-renderers = {
-    "Forecast": render_forecast,
-    "Agent activity": render_agent_activity,
-    "EDA": render_eda,
-    "Explainability": render_explainability,
-    "Monitoring": render_monitoring,
-    "Assistant": render_assistant,
+    "Analysis": [
+        ("history", "History", "query_stats"),
+        ("explain", "Why this forecast", "account_tree"),
+    ],
+    "Operations": [
+        ("models", "Model quality", "leaderboard"),
+        ("drift", "Drift", "monitor_heart"),
+    ],
 }
-renderers[page or "Forecast"]()
+
+page = st.navigation(
+    {
+        section: [
+            st.Page(
+                f"app_pages/{name}.py",
+                title=title,
+                icon=f":material/{icon}:",
+                default=name == "forecast",
+            )
+            for name, title, icon in pages
+        ]
+        for section, pages in PAGES.items()
+    }
+)
+ui.sidebar()
+page.run()

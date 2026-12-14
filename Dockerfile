@@ -42,6 +42,7 @@ COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
 COPY --chown=app:app agentweather/ ./agentweather/
 COPY --chown=app:app dashboard/ ./dashboard/
+COPY --chown=app:app .streamlit/config.toml ./.streamlit/config.toml
 USER app
 ENTRYPOINT ["python", "-m", "agentweather.cli"]
 CMD ["check-config"]

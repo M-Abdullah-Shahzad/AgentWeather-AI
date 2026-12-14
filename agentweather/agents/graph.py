@@ -1,13 +1,16 @@
-"""LangGraph workflow for forecasts, alerts, reports, drift and durable state."""
+"""LangGraph workflow for forecasts, alerts, reports, drift and durable state.
 
-import hashlib
+Runs share state through the Forecast Ledger: each run stores one compact JSON document
+(active hazards, last report time, drift and data quality) on its first forecast row,
+and the next run reads the newest one. A run never embeds an earlier run's state.
+"""
+
 import json
 import logging
 import re
-import time
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import TypedDict
+from dataclasses import dataclass, field
+from typing import Any, TypedDict
 from uuid import NAMESPACE_URL, uuid5
 
 import numpy as np
@@ -15,31 +18,48 @@ import pandas as pd
 import requests
 from langgraph.graph import END, START, StateGraph
 
-from agentweather.agents.rules import ALERT_RULES, AUDIENCES, template_alert, template_report
+from agentweather.agents.llm import LlmResult, call_with_fallback
+from agentweather.agents.rules import (
+    ALERT_RULES,
+    AUDIENCE_NAMES,
+    AUDIENCES,
+    METRIC_NAMES,
+    forecast_digest,
+    format_time,
+    format_value,
+    template_alert,
+    template_report,
+)
 from agentweather.config import Settings
 from agentweather.feature_store.schemas import (
     AGENT_CALL_LOG,
     AGENT_FAILURE_LOG,
     ALERTS,
+    DRIFT_LOG,
     FORECASTS,
     WEATHER_FEATURES,
     WEATHER_REPORTS,
 )
 from agentweather.feature_store.store import FeatureStore
+from agentweather.features.engineering import BASE_COLS
 from agentweather.features.schema import TS
-from agentweather.monitoring.drift import (
-    DriftResult,
-    compare_data,
-    record_drift,
-)
+from agentweather.monitoring.drift import DriftResult, record_drift, seasonal_data_drift
 from agentweather.monitoring.quality import assess_quality
-from agentweather.training.dataset import FEATURES, prepare
+from agentweather.training.dataset import prepare, usable
 from agentweather.training.inference import load_registered_champion
 from agentweather.training.metrics import brier, primary, rmse
-from agentweather.training.registry import LocalModelRegistry
 from agentweather.training.targets import BY_NAME, TARGETS
 
 log = logging.getLogger(__name__)
+
+HOUR = pd.Timedelta(1, unit="h")
+DAILY_REPORT_HOUR = 6  # local time
+# Matured forecasts needed before recent error is compared with validation error
+MIN_MATURED_FORECASTS = 24
+
+
+class StaleFeaturesError(RuntimeError):
+    """The newest usable feature row is too old to forecast the next 24 hours from."""
 
 
 class WeatherState(TypedDict, total=False):
@@ -47,7 +67,9 @@ class WeatherState(TypedDict, total=False):
     now: str
     previous_state: dict
     forecasts: list[dict]
-    alerts: list[dict]
+    alerts: list[dict]  # alerts newly issued by this run
+    active_alerts: dict[str, dict]  # every ongoing hazard, by rule
+    last_report_at: str | None
     report: str
     report_model: str
     report_fallback: bool
@@ -71,6 +93,8 @@ class AgentDependencies:
     drift_checker: Callable[[pd.Timestamp], list[DriftResult]] | None = None
     dispatch: Callable[[], None] | None = None
     clock: Callable[[], pd.Timestamp] = lambda: pd.Timestamp.now(tz="UTC")
+    # Champions loaded this run, so Hopsworks models are downloaded once per run
+    champions: dict[str, tuple[Any, dict]] = field(default_factory=dict)
 
 
 def _utc_hour(value) -> pd.Timestamp:
@@ -83,124 +107,63 @@ def _run_id(now: pd.Timestamp) -> str:
     return f"agentweather-{now:%Y%m%dT%H00Z}"
 
 
+def _champion(deps: AgentDependencies, target: str) -> tuple[Any, dict]:
+    """(model, registry entry) from the configured backend; KeyError when none exists."""
+    if target not in deps.champions:
+        deps.champions[target] = load_registered_champion(
+            deps.settings, target, f"{deps.settings.local_data_dir}/models"
+        )
+    return deps.champions[target]
+
+
+def _version(entry: dict) -> str:
+    return str(entry.get("version", entry.get("run_id", "unknown")))
+
+
 def _forecast_from_champions(
     deps: AgentDependencies, now: pd.Timestamp, run_id: str
 ) -> list[dict]:
     features = deps.store.read(WEATHER_FEATURES)
     frame = prepare(features)
-    usable = frame["window_complete"] & frame[FEATURES].notna().all(axis=1)
-    origins = frame.index[usable]
+    frame = frame[frame.index <= now]
+    origins = frame.index[usable(frame)]
     if not len(origins):
-        raise ValueError("no complete feature row is available for inference")
+        raise StaleFeaturesError("no complete feature row is available for inference")
     origin = origins[-1]
+    age = (now - origin) / HOUR
+    if age > deps.settings.max_feature_age_hours:
+        raise StaleFeaturesError(
+            f"newest complete feature row is {age:.0f} h old ({origin:%Y-%m-%d %H:00} UTC); "
+            f"the limit is {deps.settings.max_feature_age_hours} h. Run 'ingest' first."
+        )
     forecasts = []
-    model_root = f"{deps.settings.local_data_dir}/models"
     for target in TARGETS:
-        model, entry = load_registered_champion(deps.settings, target.name, model_root)
+        model, entry = _champion(deps, target.name)
         values = model.predict(frame, pd.DatetimeIndex([origin]))[0]
         if target.kind == "circular":
             directions = np.degrees(np.arctan2(values[:, 0], values[:, 1])) % 360
             values = directions[:, None]
         for horizon, output in enumerate(values, start=1):
+            target_ts = origin + pd.Timedelta(horizon, unit="h")
+            if target_ts < now:  # already over when the origin lags a few hours
+                continue
             forecasts.append(
                 {
                     "run_id": run_id,
                     "metric": target.name,
-                    "target_ts": origin + pd.Timedelta(horizon, unit="h"),
+                    "target_ts": target_ts,
                     "horizon": horizon,
                     "value": float(output[0]),
                     "forecast_at": now,
                     "model": entry["model"],
-                    "model_version": str(entry.get("version", entry.get("run_id", "unknown"))),
+                    "model_version": _version(entry),
                 }
             )
     return forecasts
 
 
-def _groq_call(settings: Settings, model: str, prompt: str) -> str:
-    key = settings.groq_api_key.get_secret_value()
-    if not key:
-        raise RuntimeError("GROQ_API_KEY is unset")
-    from langchain_groq import ChatGroq
-
-    response = ChatGroq(
-        model=model,
-        api_key=key,
-        timeout=settings.llm_timeout_seconds,
-    ).invoke(prompt)
-    text = response.content
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("LLM returned an empty response")
-    return text.strip()
-
-
-def _llm_text(
-    deps: AgentDependencies,
-    state: WeatherState,
-    agent: str,
-    prompt: str,
-    fallback: str,
-) -> tuple[str, str, bool, list[dict], list[dict]]:
-    call_logs, failure_logs = [], []
-    models = (deps.settings.llm_model, deps.settings.llm_fallback_model)
-    for attempt, model_name in enumerate(models, start=1):
-        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        call_id = str(
-            uuid5(
-                NAMESPACE_URL,
-                f"{state['run_id']}:{agent}:{model_name}:{attempt}:{prompt_hash}",
-            )
-        )
-        started = time.monotonic()
-        try:
-            response = (
-                deps.llm_call(model_name, prompt)
-                if deps.llm_call
-                else _groq_call(deps.settings, model_name, prompt)
-            )
-            if not isinstance(response, str) or not response.strip():
-                raise ValueError("LLM returned an empty response")
-            call_logs.append(
-                {
-                    "call_id": call_id,
-                    "called_at": _utc_hour(state["now"]),
-                    "agent": agent,
-                    "prompt": prompt,
-                    "response": response.strip(),
-                    "latency_ms": (time.monotonic() - started) * 1000,
-                    "status": "ok",
-                    "model": model_name,
-                }
-            )
-            return response.strip(), model_name, False, call_logs, failure_logs
-        except Exception as exc:  # provider boundary: log the failure without URL/key text
-            call_logs.append(
-                {
-                    "call_id": call_id,
-                    "called_at": _utc_hour(state["now"]),
-                    "agent": agent,
-                    "prompt": prompt,
-                    "response": "",
-                    "latency_ms": (time.monotonic() - started) * 1000,
-                    "status": "error",
-                    "model": model_name,
-                }
-            )
-            failure_logs.append(
-                {
-                    "call_id": call_id,
-                    "failed_at": _utc_hour(state["now"]),
-                    "agent": agent,
-                    "error_type": type(exc).__name__,
-                    "message": f"{agent} provider attempt failed; details redacted",
-                    "fallback_used": True,
-                }
-            )
-            log.warning("%s provider attempt %d failed (%s)", agent, attempt, type(exc).__name__)
-    return fallback, "template", True, call_logs, failure_logs
-
-
 def _find_alert_contexts(forecasts: list[dict]) -> list[dict]:
+    """The first matching hour of every rule the forecast triggers."""
     contexts = []
     for rule in ALERT_RULES:
         matches = [
@@ -218,7 +181,6 @@ def _find_alert_contexts(forecasts: list[dict]) -> list[dict]:
                 "target_ts": row["target_ts"],
                 "level": rule.level,
                 "rule_id": rule.rule_id,
-                "unit": rule.unit,
             }
         )
     return contexts
@@ -228,117 +190,109 @@ def _stable_alert_id(run_id: str, metric: str, rule_id: str, audience: str) -> s
     return str(uuid5(NAMESPACE_URL, f"{run_id}:{metric}:{rule_id}:{audience}"))
 
 
-def _data_drift_from_registry(deps: AgentDependencies, now: pd.Timestamp):
-    if deps.settings.feature_store_backend == "local":
-        registry = LocalModelRegistry(f"{deps.settings.local_data_dir}/models")
-        candidates = [
-            registry.current(target.name)
-            for target in TARGETS
-            if registry.current(target.name) is not None
-        ]
-    else:
-        candidates = []
-        for target in TARGETS:
-            try:
-                _, entry = load_registered_champion(
-                    deps.settings, target.name, f"{deps.settings.local_data_dir}/models"
-                )
-                candidates.append(entry)
-                break
-            except KeyError:
-                continue
-    if not candidates:
+def _report_due(now: pd.Timestamp, last_report_at: str | None, timezone: str) -> bool:
+    """True from 06:00 local time until a report has been written since then, so a late
+    or skipped scheduled run still produces the daily report."""
+    local = now.tz_convert(timezone)
+    if local.hour < DAILY_REPORT_HOUR:
+        return False
+    due_since = local.normalize() + pd.Timedelta(DAILY_REPORT_HOUR, unit="h")
+    return last_report_at is None or pd.Timestamp(last_report_at) < due_since
+
+
+def latest_shared_state(store: FeatureStore, now: pd.Timestamp) -> dict:
+    """State saved by the newest run of the last 24 h, or {}."""
+    day = pd.Timedelta(24, unit="h")
+    ledger = store.read(FORECASTS, now - day, now + day)
+    if ledger.empty:
+        return {}
+    made = pd.to_datetime(ledger["forecast_at"], utc=True)
+    saved = ledger[(made <= now) & (made > now - day) & ledger["shared_state"].fillna("").ne("")]
+    if saved.empty:
+        return {}
+    return json.loads(saved.sort_values("forecast_at").iloc[-1]["shared_state"])
+
+
+def _data_drift(deps: AgentDependencies, now: pd.Timestamp):
+    window = None
+    for target in TARGETS:
+        try:
+            _, entry = _champion(deps, target.name)
+        except KeyError:
+            continue
+        window = entry.get("metadata", {}).get("training_window", {})
+        break
+    if window is None:
         return [], ["no registered model reference distribution is available"]
-    metadata = candidates[0].get("metadata", {})
-    window = metadata.get("training_window", {})
-    start, end = window.get("start"), window.get("end")
-    if not start or not end:
+    if not window.get("start") or not window.get("end"):
         return [], ["registered model metadata has no training window"]
     features = deps.store.read(WEATHER_FEATURES)
     if features.empty:
         return [], ["no weather feature rows are available for drift checks"]
-    features[TS] = pd.to_datetime(features[TS], utc=True)
-    start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
-    reference = features[(features[TS] >= start_ts) & (features[TS] <= end_ts)]
-    current = features[(features[TS] > now - pd.Timedelta(7, unit="D")) & (features[TS] <= now)]
-    current = current[current["window_complete"].astype(bool)]
-    if len(reference) < 48 or len(current) < 2:
-        return [], ["insufficient complete history for data drift comparison"]
-    columns = [
-        column
-        for column in FEATURES
-        if column in reference and column in current
-        and reference[column].notna().sum() >= 2
-        and current[column].notna().sum() >= 2
-    ]
-    if not columns:
-        return [], ["no numeric features have enough values for drift comparison"]
-    results = [
-        compare_data(
-            column,
-            reference[column],
-            current[column],
-            psi_threshold=deps.settings.data_drift_psi_threshold,
-        )
-        for column in columns
-    ]
-    return results, []
+    # Base signals only: lags and rolling means repeat them, and calendar features
+    # (hour, month, ...) differ from the training year by construction.
+    return seasonal_data_drift(
+        prepare(features)[BASE_COLS],
+        BASE_COLS,
+        now,
+        pd.Timestamp(window["start"]),
+        pd.Timestamp(window["end"]),
+        deps.settings.data_drift_psi_threshold,
+    )
 
 
-def _model_drift_from_ledger(deps: AgentDependencies, now: pd.Timestamp):
-    forecasts = deps.store.read(
-        FORECASTS, now - pd.Timedelta(7, unit="D"), now
-    )
-    if forecasts.empty:
+def _model_drift_from_ledger(deps: AgentDependencies, now: pd.Timestamp) -> list[DriftResult]:
+    """Last week's forecast error of each current champion vs its validation error."""
+    week = pd.Timedelta(7, unit="D")
+    forecasts = deps.store.read(FORECASTS, now - week, now)
+    features = deps.store.read(WEATHER_FEATURES, now - week, now)
+    if forecasts.empty or features.empty:
         return []
-    features = deps.store.read(
-        WEATHER_FEATURES, now - pd.Timedelta(7, unit="D"), now
-    )
-    if features.empty:
-        return []
-    features[TS] = pd.to_datetime(features[TS], utc=True)
-    actuals = features.set_index(TS)
+    actuals = features.assign(**{TS: pd.to_datetime(features[TS], utc=True)}).set_index(TS)
     results = []
-    registry = LocalModelRegistry(f"{deps.settings.local_data_dir}/models")
     for target in TARGETS:
-        entry = registry.current(target.name)
-        if entry is None:
+        try:
+            _, entry = _champion(deps, target.name)
+        except KeyError:
             continue
-        metadata = entry.get("metadata", {})
-        baseline = (
-            metadata.get("validation", {}).get("overall", {}).get(primary(target))
-        )
+        overall = entry.get("metadata", {}).get("validation", {}).get("overall", {})
+        baseline = overall.get(primary(target))
         if baseline is None or float(baseline) <= 0:
             continue
+        # Only the current version: after retraining, the old model's errors say nothing
         rows = forecasts[
             (forecasts["metric"] == target.name)
-            & (pd.to_datetime(forecasts["target_ts"], utc=True) <= now)
+            & (forecasts["model_version"] == _version(entry))
         ]
-        if rows.empty:
-            continue
-        timestamps = pd.to_datetime(rows["target_ts"], utc=True)
-        actual_column = "wind_dir_deg" if target.kind == "circular" else target.columns[0]
-        matched = rows.assign(actual=timestamps.map(actuals[actual_column]))
+        # Imputed observations are estimates, not the truth to score against
+        observed = actuals[(actuals["imputed_flags"].astype("int64") & target.input_bits) == 0]
+        column = "wind_dir_deg" if target.kind == "circular" else target.columns[0]
+        truth = (
+            np.degrees(np.arctan2(observed["wind_dir_sin"], observed["wind_dir_cos"])) % 360
+            if column == "wind_dir_deg"
+            else observed[column]
+        )
+        matched = rows.assign(actual=pd.to_datetime(rows["target_ts"], utc=True).map(truth))
         matched = matched.dropna(subset=["actual", "value"])
-        if len(matched) < 2:
+        if len(matched) < MIN_MATURED_FORECASTS:
             continue
         y = matched["actual"].to_numpy(dtype="float64")
         prediction = matched["value"].to_numpy(dtype="float64")
         if target.kind == "probability":
             score = brier(y, prediction)
         elif target.kind == "circular":
-            delta = np.abs((prediction - y + 180.0) % 360.0 - 180.0)
-            score = float(delta.mean())
+            score = float(np.abs((prediction - y + 180.0) % 360.0 - 180.0).mean())
         else:
             score = rmse(y, prediction)
         ratio = score / float(baseline)
+        threshold = deps.settings.model_drift_ratio_threshold
         results.append(
             DriftResult(
                 metric=target.name,
                 drift_type="model",
                 score=ratio,
-                threshold=deps.settings.model_drift_ratio_threshold,
-                drifted=ratio >= deps.settings.model_drift_ratio_threshold,
+                threshold=threshold,
+                drifted=ratio >= threshold,
                 detail={
                     "recent_score": score,
                     "validation_score": float(baseline),
@@ -375,23 +329,58 @@ def _dispatch_retraining(deps: AgentDependencies, now: pd.Timestamp) -> None:
         raise RuntimeError(f"GitHub repository dispatch returned HTTP {response.status_code}")
 
 
+def _retraining_actions(
+    deps: AgentDependencies, now: pd.Timestamp, triggered: list[DriftResult]
+) -> tuple[dict[tuple[str, str], str], list[str]]:
+    """Request at most one retraining per cooldown period and say what was done.
+
+    Any model drift requests it; data drift does once several signals drift together
+    (a single unusual signal is usually just weather)."""
+    actions = {(r.metric, r.drift_type): "logged" for r in triggered}
+    data = [r for r in triggered if r.drift_type == "data"]
+    reasons = [r for r in triggered if r.drift_type == "model"]
+    if len(data) >= deps.settings.data_drift_retrain_signals:
+        reasons += data
+    if not reasons:
+        return actions, []
+    keys = [(r.metric, r.drift_type) for r in reasons]
+    cooldown = pd.Timedelta(deps.settings.retrain_cooldown_hours, unit="h")
+    recent = deps.store.read(DRIFT_LOG, now - cooldown, now)
+    recent = recent[recent["action_taken"] == "retraining_requested"]
+    if not recent.empty:
+        # A re-run of the requesting hour keeps that event's action on record
+        this_hour = recent[pd.to_datetime(recent["observed_at"], utc=True) == now]
+        own = set(zip(this_hour["metric"], this_hour["drift_type"], strict=True))
+        actions |= {k: "retraining_requested" if k in own else "retraining_cooldown" for k in keys}
+        return actions, []
+    try:
+        _dispatch_retraining(deps, now)
+    except Exception as exc:  # dispatch boundary; preserve event and expose outcome
+        log.error("retraining dispatch failed (%s)", type(exc).__name__)
+        actions |= dict.fromkeys(keys, "dispatch_failed")
+        return actions, [f"retraining dispatch failed ({type(exc).__name__})"]
+    actions |= dict.fromkeys(keys, "retraining_requested")
+    return actions, []
+
+
 def build_weather_graph(deps: AgentDependencies):
+    def ask(state: WeatherState, agent: str, prompt: str, fallback: str) -> LlmResult:
+        return call_with_fallback(
+            deps.settings,
+            state["run_id"],
+            agent,
+            prompt,
+            fallback,
+            _utc_hour(state["now"]),
+            deps.llm_call,
+        )
+
     def load_state(state: WeatherState) -> dict:
         now = _utc_hour(state.get("now", deps.clock()))
-        run_id = state.get("run_id") or _run_id(now)
-        previous = deps.store.read(
-            FORECASTS, now - pd.Timedelta(24, unit="h"), now + pd.Timedelta(24, unit="h")
-        )
-        previous_state = {}
-        if not previous.empty:
-            previous = previous.sort_values("forecast_at")
-            encoded = previous.iloc[-1]["shared_state"]
-            if encoded:
-                previous_state = json.loads(encoded)
         return {
             "now": now.isoformat(),
-            "run_id": run_id,
-            "previous_state": previous_state,
+            "run_id": state.get("run_id") or _run_id(now),
+            "previous_state": latest_shared_state(deps.store, now),
             "call_logs": [],
             "failure_logs": [],
             "monitoring_notes": [],
@@ -450,34 +439,43 @@ def build_weather_graph(deps: AgentDependencies):
 
     def alert_agent(state: WeatherState) -> dict:
         now = _utc_hour(state["now"])
-        contexts = _find_alert_contexts(state["forecasts"])
-        alerts, calls, failures = [], [], []
-        for context in contexts:
+        previous = state["previous_state"].get("active_alerts", {})
+        repeat = pd.Timedelta(deps.settings.alert_repeat_hours, unit="h")
+        alerts, active, calls, failures = [], {}, [], []
+        for context in _find_alert_contexts(state["forecasts"]):
+            rule_id = context["rule_id"]
+            known = previous.get(rule_id)
+            hazard = {
+                **context,
+                "target_ts": str(context["target_ts"]),
+                "first_seen": known["first_seen"] if known else now.isoformat(),
+                "alerted_at": known["alerted_at"] if known else now.isoformat(),
+                "alert_ids": known["alert_ids"] if known else [],
+            }
+            active[rule_id] = hazard
+            if known and now - pd.Timestamp(known["alerted_at"]) < repeat:
+                continue  # already announced and still ongoing
+            hazard["alerted_at"], hazard["alert_ids"] = now.isoformat(), []
             for audience in AUDIENCES:
                 prompt = (
                     "Write one concise weather alert for the specified audience. "
                     "Use only the supplied metric, value, time, and rule. Do not invent "
-                    "conditions, impacts, locations, or advice.\n"
-                    f"Audience: {audience}\n"
-                    f"Metric: {context['metric']}; value: {context['value']} {context['unit']}; "
-                    f"time: {context['target_ts']}; rule: {context['rule_id']}."
+                    "conditions, impacts, locations, or advice. Plain text, no heading.\n"
+                    f"Audience: {AUDIENCE_NAMES[audience]}\n"
+                    f"Metric: {METRIC_NAMES[context['metric']]}; "
+                    f"value: {format_value(context['metric'], context['value'])}; "
+                    f"from: {format_time(context['target_ts'])}; rule: {rule_id}."
                 )
                 fallback = template_alert(
-                    context["metric"],
-                    context["value"],
-                    context["unit"],
-                    str(context["target_ts"]),
-                    audience,
-                    context["rule_id"],
+                    context["metric"], context["value"], context["target_ts"], audience, rule_id
                 )
-                text, _, _, new_calls, new_failures = _llm_text(
-                    deps, state, "alert", prompt, fallback
-                )
-                calls.extend(new_calls)
-                failures.extend(new_failures)
+                result = ask(state, "alert", prompt, fallback)
+                calls.extend(result.calls)
+                failures.extend(result.failures)
                 alert_id = _stable_alert_id(
-                    state["run_id"], context["metric"], context["rule_id"], audience
+                    state["run_id"], context["metric"], rule_id, audience
                 )
+                hazard["alert_ids"].append(alert_id)
                 alerts.append(
                     {
                         "alert_id": alert_id,
@@ -485,14 +483,17 @@ def build_weather_graph(deps: AgentDependencies):
                         "metric": context["metric"],
                         "level": context["level"],
                         "audience": audience,
-                        "message": text,
-                        "rule_id": context["rule_id"],
+                        "message": result.text,
+                        "rule_id": rule_id,
                     }
                 )
-        local_hour = now.tz_convert(deps.settings.timezone).hour
+        last_report_at = state["previous_state"].get("last_report_at")
         return {
             "alerts": alerts,
-            "report_needed": bool(alerts) or local_hour == 6,
+            "active_alerts": active,
+            "last_report_at": last_report_at,
+            "report_needed": bool(alerts)
+            or _report_due(now, last_report_at, deps.settings.timezone),
             "call_logs": state["call_logs"] + calls,
             "failure_logs": state["failure_logs"] + failures,
         }
@@ -500,55 +501,42 @@ def build_weather_graph(deps: AgentDependencies):
     def report_agent(state: WeatherState) -> dict:
         now = _utc_hour(state["now"])
         city = deps.settings.city_name or "the configured city"
-        fallback = template_report(state["forecasts"], state["alerts"], city)
+        hazards = list(state["active_alerts"].values())
+        hazard_lines = [
+            f"{h['rule_id']} ({h['level']}): {format_value(h['metric'], h['value'])} "
+            f"from {format_time(h['target_ts'])}"
+            for h in hazards
+        ]
         prompt = (
-            "Write a concise news-style weather summary using only the verified "
-            "forecast rows and alerts below. Do not add unsupported values or claims.\n"
-            f"City: {city}\n"
-            f"Forecast rows: {json.dumps(state['forecasts'], default=str)}\n"
-            f"Alerts: {json.dumps(state['alerts'], default=str)}"
+            "Write a concise news-style weather report (two or three short paragraphs, plain "
+            "text) using only the verified forecast and active alerts below. Do not add "
+            "unsupported values or claims.\n"
+            f"City: {city}\nForecast for the next 24 hours:\n"
+            f"{forecast_digest(state['forecasts'])}\n"
+            f"Active alerts: {'; '.join(hazard_lines) or 'none'}"
         )
-        text, model_name, used_fallback, calls, failures = _llm_text(
-            deps, state, "weather_report", prompt, fallback
+        result = ask(
+            state, "weather_report", prompt, template_report(state["forecasts"], hazards, city)
         )
         return {
-            "report": text,
-            "report_model": model_name,
-            "report_fallback": used_fallback,
+            "report": result.text,
+            "report_model": result.model,
+            "report_fallback": result.fallback,
             "report_created_at": now.isoformat(),
-            "call_logs": state["call_logs"] + calls,
-            "failure_logs": state["failure_logs"] + failures,
+            "last_report_at": now.isoformat(),
+            "call_logs": state["call_logs"] + result.calls,
+            "failure_logs": state["failure_logs"] + result.failures,
         }
 
     def drift_agent(state: WeatherState) -> dict:
         now = _utc_hour(state["now"])
-        results, notes = [], []
         if deps.drift_checker:
-            results.extend(deps.drift_checker(now))
+            results, notes = list(deps.drift_checker(now)), []
         else:
-            data_results, data_notes = _data_drift_from_registry(deps, now)
-            results.extend(data_results)
-            results.extend(_model_drift_from_ledger(deps, now))
-            notes.extend(data_notes)
+            results, notes = _data_drift(deps, now)
+            results = results + _model_drift_from_ledger(deps, now)
         triggered = [result for result in results if result.drifted]
-        actions = {}
-        dispatch_attempted = False
-        for result in triggered:
-            key = (result.metric, result.drift_type)
-            if result.drift_type != "model":
-                actions[key] = "logged"
-                continue
-            if dispatch_attempted:
-                actions[key] = "retraining_already_requested"
-                continue
-            dispatch_attempted = True
-            try:
-                _dispatch_retraining(deps, now)
-                actions[key] = "retraining_requested"
-            except Exception as exc:  # dispatch boundary; preserve event and expose outcome
-                actions[key] = "dispatch_failed"
-                notes.append(f"retraining dispatch failed ({type(exc).__name__})")
-                log.error("retraining dispatch failed (%s)", type(exc).__name__)
+        actions, dispatch_notes = _retraining_actions(deps, now, triggered)
         record_drift(deps.store, triggered, now, actions=actions)
         features = deps.store.read(WEATHER_FEATURES, now - pd.Timedelta(24, unit="h"), now)
         quality = assess_quality(features, now=now).to_dict() if not features.empty else {
@@ -566,26 +554,26 @@ def build_weather_graph(deps: AgentDependencies):
             ],
             "drift_detected": bool(triggered),
             "data_quality": quality,
-            "monitoring_notes": state["monitoring_notes"] + notes,
+            "monitoring_notes": state["monitoring_notes"] + notes + dispatch_notes,
         }
 
     def persist_state(state: WeatherState) -> dict:
+        quality = state.get("data_quality", {})
         shared = {
             "run_id": state["run_id"],
-            "alerts": state.get("alerts", []),
-            "report": state.get("report"),
-            "drift_events": state.get("drift_events", []),
-            "data_quality": state.get("data_quality", {}),
+            "previous_run_id": state["previous_state"].get("run_id"),
+            "active_alerts": state.get("active_alerts", {}),
+            "last_report_at": state.get("last_report_at"),
+            "drifted": [
+                {k: e[k] for k in ("metric", "drift_type", "score", "threshold", "action_taken")}
+                for e in state.get("drift_events", [])
+                if e["drifted"]
+            ],
+            "data_quality": {k: quality.get(k) for k in ("healthy", "stale", "staleness_hours")},
             "monitoring_notes": state.get("monitoring_notes", []),
-            "previous_state": state.get("previous_state", {}),
-            "call_ids": [row["call_id"] for row in state.get("call_logs", [])],
-            "failure_ids": [row["call_id"] for row in state.get("failure_logs", [])],
         }
-        rows = [
-            {**row, "shared_state": json.dumps(shared, default=str, allow_nan=False)}
-            for row in state["forecasts"]
-        ]
-        deps.store.insert(FORECASTS, pd.DataFrame(rows))
+        # The ledger goes last: its state says alerts and reports exist, so a failure
+        # part-way makes the next run issue them instead of assuming they were sent.
         if state.get("alerts"):
             deps.store.insert(ALERTS, pd.DataFrame(state["alerts"]))
         if state.get("report") is not None:
@@ -607,6 +595,9 @@ def build_weather_graph(deps: AgentDependencies):
             deps.store.insert(AGENT_CALL_LOG, pd.DataFrame(state["call_logs"]))
         if state.get("failure_logs"):
             deps.store.insert(AGENT_FAILURE_LOG, pd.DataFrame(state["failure_logs"]))
+        rows = [dict(row) for row in state["forecasts"]]
+        rows[0]["shared_state"] = json.dumps(shared, default=str, allow_nan=False)
+        deps.store.insert(FORECASTS, pd.DataFrame(rows))
         return {"persisted": True}
 
     builder = StateGraph(WeatherState)

@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+import pandas as pd
+
 
 @dataclass(frozen=True)
 class AlertRule:
@@ -45,35 +47,124 @@ METRIC_UNITS = {
     "wind_speed_ms": "m/s",
     "wind_dir_deg": "°",
 }
+METRIC_NAMES = {
+    "aqi": "Air quality index",
+    "temperature_c": "Temperature",
+    "precip_mm": "Precipitation",
+    "rain_probability": "Chance of rain",
+    "humidity_pct": "Humidity",
+    "uv_index": "UV index",
+    "wind_speed_ms": "Wind speed",
+    "wind_dir_deg": "Wind direction",
+}
+RULE_NAMES = {
+    "aqi_unhealthy": "Unhealthy air",
+    "extreme_heat": "Extreme heat",
+    "extreme_cold": "Extreme cold",
+    "heavy_precipitation": "Heavy rain",
+    "rain_likely": "Rain likely",
+    "high_humidity": "High humidity",
+    "low_humidity": "Low humidity",
+    "extreme_uv": "Very high UV",
+    "strong_wind": "Strong wind",
+}
+AUDIENCE_NAMES = {
+    "public": "the general public",
+    "sensitive_groups": "sensitive groups",
+    "outdoor_workers": "outdoor workers",
+}
+DIGEST_STEP_HOURS = 3
+DRY_BELOW = 0.1  # rain probability (0-1) and mm/h
 
 
-def template_alert(
-    metric: str, value: float, unit: str, target_time: str, audience: str, rule_id: str
-) -> str:
+def format_value(metric: str, value: float) -> str:
+    if metric == "rain_probability":
+        return f"{value * 100:.0f}%"
+    if metric in ("aqi", "uv_index"):
+        return f"{value:.0f}"
+    if metric in ("humidity_pct", "wind_dir_deg"):
+        return f"{value:.0f}{METRIC_UNITS[metric]}"
+    return f"{value:.1f} {METRIC_UNITS.get(metric, '')}".strip()
+
+
+def format_time(value) -> str:
+    stamp = pd.Timestamp(value)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    return f"{stamp:%H:%M} UTC on {stamp.day} {stamp:%b}"
+
+
+def template_alert(metric: str, value: float, target_time, audience: str, rule_id: str) -> str:
     if audience not in AUDIENCES:
         raise ValueError(f"unsupported alert audience: {audience}")
     return (
-        f"{metric} is forecast at {value:g} {unit} for {target_time} UTC "
-        f"({rule_id}). This alert is for {audience.replace('_', ' ')}."
+        f"{RULE_NAMES[rule_id]} alert for {AUDIENCE_NAMES[audience]}: "
+        f"{METRIC_NAMES[metric].lower()} is forecast at {format_value(metric, value)} "
+        f"from {format_time(target_time)}."
     )
+
+
+def forecast_digest(forecasts: list[dict]) -> str:
+    """Low, high and 3-hourly values per metric: everything a summary needs, in about
+    2,000 characters instead of 50,000 for the raw rows (LLM free tiers limit tokens)."""
+    lines = []
+    for metric in METRIC_UNITS:
+        rows = sorted(
+            (r for r in forecasts if r["metric"] == metric),
+            key=lambda r: pd.Timestamp(r["target_ts"]),
+        )
+        if not rows:
+            continue
+        series = "; ".join(
+            f"{pd.Timestamp(r['target_ts']):%d %b %H:%M} {format_value(metric, float(r['value']))}"
+            for r in rows[::DIGEST_STEP_HOURS]
+        )
+        if metric == "wind_dir_deg":  # a minimum or maximum angle means nothing
+            lines.append(f"{METRIC_NAMES[metric]}: {series}")
+            continue
+        low = min(rows, key=lambda r: float(r["value"]))
+        high = max(rows, key=lambda r: float(r["value"]))
+        lines.append(
+            f"{METRIC_NAMES[metric]}: low {format_value(metric, float(low['value']))} at "
+            f"{format_time(low['target_ts'])}, high {format_value(metric, float(high['value']))} "
+            f"at {format_time(high['target_ts'])}. Values: {series}"
+        )
+    return "\n".join(lines)
 
 
 def template_report(forecasts: list[dict], alerts: list[dict], city: str) -> str:
+    """Readable report without an LLM. `alerts`: one entry per active hazard."""
     if not forecasts:
         return f"No verified forecast values are available for {city}."
-    peaks = {}
-    for row in forecasts:
-        metric = row["metric"]
-        value = float(row["value"])
-        if metric not in peaks or abs(value) > abs(float(peaks[metric]["value"])):
-            peaks[metric] = row
-    summaries = [
-        f"{name}: {float(row['value']):g} {METRIC_UNITS.get(name, '')} at {row['target_ts']}"
-        for name, row in sorted(peaks.items())
-    ]
-    alert_count = len(alerts)
-    return (
-        f"{city} 24-hour weather summary. Forecast values: "
-        + "; ".join(summaries)
-        + f". Active audience-specific alerts: {alert_count}."
+    span: dict[str, tuple[dict, dict]] = {}
+    for metric in METRIC_UNITS:
+        rows = [r for r in forecasts if r["metric"] == metric]
+        if rows:
+            span[metric] = (
+                min(rows, key=lambda r: float(r["value"])),
+                max(rows, key=lambda r: float(r["value"])),
+            )
+    sentences = [f"{city} 24-hour weather summary."]
+    if "temperature_c" in span:
+        low, high = span["temperature_c"]
+        sentences.append(
+            f"Temperatures range from {format_value('temperature_c', float(low['value']))} "
+            f"to {format_value('temperature_c', float(high['value']))}, "
+            f"peaking at {format_time(high['target_ts'])}."
+        )
+    rain = [m for m in ("rain_probability", "precip_mm") if m in span]
+    dry = bool(rain) and all(float(span[m][1]["value"]) < DRY_BELOW for m in rain)
+    if dry:
+        sentences.append("No significant rain is expected.")
+    for metric in ("aqi", "rain_probability", "precip_mm", "humidity_pct", "uv_index",
+                   "wind_speed_ms"):
+        if metric in span and not (dry and metric in rain):
+            high = span[metric][1]
+            sentences.append(
+                f"{METRIC_NAMES[metric]} peaks at {format_value(metric, float(high['value']))} "
+                f"at {format_time(high['target_ts'])}."
+            )
+    hazards = sorted({METRIC_NAMES[a["metric"]].lower() for a in alerts})
+    sentences.append(
+        f"Alerts are active for {', '.join(hazards)}." if hazards else "No alerts are active."
     )
+    return " ".join(sentences)

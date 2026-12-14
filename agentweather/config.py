@@ -51,12 +51,20 @@ class Settings(BaseSettings):
     delay_grace_hours: int = 6
 
     groq_api_key: SecretStr = SecretStr("")
-    llm_model: str = "llama-3.3-70b-versatile"
-    llm_fallback_model: str = "llama-3.1-8b-instant"
+    llm_model: str = "openai/gpt-oss-120b"
+    llm_fallback_model: str = "openai/gpt-oss-20b"
     llm_timeout_seconds: int = 30
 
     data_drift_psi_threshold: float = 0.2
     model_drift_ratio_threshold: float = 1.5
+    # Data drift in this many signals at once requests retraining (model drift always does)
+    data_drift_retrain_signals: int = 3
+    retrain_cooldown_hours: int = 24
+
+    # Forecasts are refused when the newest usable feature row is older than this
+    max_feature_age_hours: int = 6
+    # An ongoing hazard is announced once, then repeated only after this long
+    alert_repeat_hours: int = 24
 
     gh_dispatch_token: SecretStr = SecretStr("")
     gh_repository: str = "M-Abdullah-Shahzad/AgentWeather-AI"

@@ -36,6 +36,9 @@ jobs:
       CITY_NAME: ${{ vars.CITY_NAME }}
       CITY_LAT: ${{ vars.CITY_LAT }}
       CITY_LON: ${{ vars.CITY_LON }}
+      TIMEZONE: ${{ vars.TIMEZONE }}
+      LLM_MODEL: ${{ vars.LLM_MODEL }}
+      LLM_FALLBACK_MODEL: ${{ vars.LLM_FALLBACK_MODEL }}
       # The scheduled pipeline always writes to Hopsworks (a runner's disk is discarded)
       FEATURE_STORE_BACKEND: hopsworks
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
@@ -54,9 +57,9 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: requirements-pipeline.txt
+          cache-dependency-path: requirements-training.txt
       - name: Install pipeline dependencies
-        run: python -m pip install -r requirements-pipeline.txt
+        run: python -m pip install -r requirements-training.txt
       - name: Check configuration
         # Reports only which required values are missing, never their contents.
         env:

@@ -10,7 +10,7 @@ DT = 1765123456  # 2025-12-07 16:04:16 UTC
 def test_openweather_current_weather():
     payload = {
         "dt": DT,
-        "main": {"temp": 21.5, "humidity": 60, "pressure": 1012},
+        "main": {"temp": 21.5, "humidity": 60, "pressure": 1016, "grnd_level": 991},
         "wind": {"speed": 3.2, "deg": 270},
         "clouds": {"all": 40},
         "rain": {"1h": 0.8},
@@ -20,6 +20,12 @@ def test_openweather_current_weather():
     assert row["temperature_c"] == 21.5
     assert row["precip_mm"] == 0.8
     assert row["wind_dir_deg"] == 270
+    assert row["pressure_hpa"] == 991  # surface pressure, like the training history
+
+
+def test_openweather_sea_level_pressure_is_never_used_as_surface_pressure():
+    payload = {"dt": DT, "main": {"temp": 10, "pressure": 1016}, "wind": {}}
+    assert pd.isna(openweather.parse_current_weather(payload).iloc[0]["pressure_hpa"])
 
 
 def test_openweather_no_rain_key_means_zero():

@@ -33,7 +33,9 @@ def parse_current_weather(payload: dict) -> pd.DataFrame:
         TS: _hour(payload["dt"]),
         "temperature_c": main.get("temp"),
         "humidity_pct": main.get("humidity"),
-        "pressure_hpa": main.get("pressure"),
+        # Surface pressure, as in the Open-Meteo history. `pressure` is reduced to sea
+        # level (about 25 hPa higher in Lahore), so it is not a substitute.
+        "pressure_hpa": main.get("grnd_level"),
         "cloud_pct": (payload.get("clouds") or {}).get("all"),
         "wind_speed_ms": wind.get("speed"),
         "wind_dir_deg": wind.get("deg"),

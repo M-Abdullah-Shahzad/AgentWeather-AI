@@ -1,0 +1,37 @@
+[theme]
+font = "sans-serif"
+baseRadius = "0.6rem"
+showWidgetBorder = true
+showSidebarBorder = true
+metricValueFontSize = "1.9rem"
+metricValueFontWeight = 600
+headingFontWeights = [700, 600, 600, 600, 600, 600]
+headingFontSizes = ["2rem", "1.35rem", "1.1rem", "1rem", "0.95rem", "0.9rem"]
+paddingTop = "3.5rem"
+
+[theme.light]
+primaryColor = "#2370cd"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f1f5fa"
+textColor = "#17212f"
+borderColor = "#dde4ee"
+chartCategoricalColors = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+
+[theme.light.sidebar]
+backgroundColor = "#f6f8fb"
+secondaryBackgroundColor = "#e8eef6"
+
+[theme.dark]
+primaryColor = "#338ced"
+backgroundColor = "#10161f"
+secondaryBackgroundColor = "#19212d"
+textColor = "#e9eef5"
+borderColor = "#2b3645"
+chartCategoricalColors = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
+
+[theme.dark.sidebar]
+backgroundColor = "#141b26"
+secondaryBackgroundColor = "#1e2836"
+
+[browser]
+gatherUsageStats = false

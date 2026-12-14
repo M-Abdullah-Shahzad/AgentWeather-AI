@@ -3,6 +3,7 @@
 *
 !agentweather/
 !dashboard/
+!.streamlit/config.toml
 !tests/
 !pyproject.toml
 !requirements-pipeline.txt
