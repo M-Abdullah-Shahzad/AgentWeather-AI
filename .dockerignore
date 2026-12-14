@@ -2,6 +2,7 @@
 # Everything else (.env, .venv, .git, notebooks, data, caches) stays out.
 *
 !agentweather/
+!dashboard/
 !tests/
 !pyproject.toml
 !requirements-pipeline.txt
