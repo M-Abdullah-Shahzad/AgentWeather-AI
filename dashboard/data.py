@@ -64,7 +64,7 @@ def load_features(days: int = 30) -> pd.DataFrame:
     settings = get_settings()
     store = open_store(settings)
     end = pd.Timestamp.now(tz="UTC")
-    start = end - pd.Timedelta(days=days)
+    start = end - pd.Timedelta(days, unit="D")
     if not isinstance(start, pd.Timestamp) or not isinstance(end, pd.Timestamp):
         raise RuntimeError("could not construct a feature-store time range")
     return store.read(WEATHER_FEATURES, start, end)

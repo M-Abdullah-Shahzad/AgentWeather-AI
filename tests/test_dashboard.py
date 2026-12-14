@@ -145,6 +145,28 @@ def test_dashboard_sections_render_with_fixture_data(dashboard_data_fixtures, pa
     assert app.header
 
 
+def test_load_features_reads_requested_utc_window(monkeypatch):
+    observed = {}
+
+    class Store:
+        def read(self, group, start, end):
+            observed.update(group=group, start=start, end=end)
+            return FEATURES
+
+    settings = Settings(_env_file=None, local_data_dir="data")
+    monkeypatch.setattr(dashboard_data, "get_settings", lambda: settings)
+    monkeypatch.setattr(dashboard_data, "open_store", lambda _: Store())
+    dashboard_data.load_features.clear()
+    try:
+        result = dashboard_data.load_features(days=2)
+    finally:
+        dashboard_data.load_features.clear()
+
+    assert result.equals(FEATURES)
+    assert observed["end"].tzinfo is not None
+    assert observed["end"] - observed["start"] == pd.Timedelta(2, unit="D")
+
+
 def test_assistant_fallback_uses_only_saved_weather_data():
     response = answer_weather_question(
         "What is the temperature?",
