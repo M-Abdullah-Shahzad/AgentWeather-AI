@@ -2,7 +2,7 @@
 
 # --- Core data ---
 numpy>=2.1
-pandas>=2.2
+pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0
 requests>=2.32
 tenacity>=9.0
@@ -29,5 +29,9 @@ langchain-core>=1.0
 langchain-groq>=1.0
 
 # --- Dashboard ---
-streamlit>=1.40
+streamlit>=1.57
 plotly>=5.24
+
+# --- API ---
+fastapi>=0.115
+uvicorn[standard]>=0.30

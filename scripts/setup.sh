@@ -8,5 +8,6 @@ cd "$(dirname "$0")/.."
 .venv/bin/python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-dev.txt
 .venv/bin/python -m pip install -e . --no-deps
 
+git config core.hooksPath .githooks
 [ -f .env ] || { cp .env.example .env; echo "Created .env - fill in your API keys."; }
 echo "Done. Activate with: source .venv/bin/activate"

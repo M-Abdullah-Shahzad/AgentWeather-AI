@@ -1,0 +1,16 @@
+# Development override: run local source without rebuilding, with verbose Python output.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml run --rm pipeline collect
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile test run --rm test
+services:
+  pipeline:
+    volumes:
+      - ./agentweather:/app/agentweather:ro
+    environment:
+      PYTHONDEVMODE: "1"
+
+  test:
+    volumes:
+      - ./agentweather:/app/agentweather:ro
+      - ./tests:/app/tests:ro
+    environment:
+      PYTHONDEVMODE: "1"
