@@ -16,4 +16,5 @@ fastapi>=0.115
 streamlit>=1.57
 pytest>=8.3
 pytest-cov>=5.0
+pip-audit>=2.7
 ruff>=0.7

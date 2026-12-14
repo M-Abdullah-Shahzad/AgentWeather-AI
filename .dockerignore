@@ -6,6 +6,7 @@
 !tests/
 !pyproject.toml
 !requirements-pipeline.txt
+!requirements-service.txt
 !requirements-ci.txt
 
 # Never send secrets, even if they end up inside a whitelisted folder.

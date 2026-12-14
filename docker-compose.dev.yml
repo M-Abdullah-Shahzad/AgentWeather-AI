@@ -8,9 +8,23 @@ services:
     environment:
       PYTHONDEVMODE: "1"
 
+  api:
+    volumes:
+      - ./agentweather:/app/agentweather:ro
+    environment:
+      PYTHONDEVMODE: "1"
+
+  dashboard:
+    volumes:
+      - ./agentweather:/app/agentweather:ro
+      - ./dashboard:/app/dashboard:ro
+    environment:
+      PYTHONDEVMODE: "1"
+
   test:
     volumes:
       - ./agentweather:/app/agentweather:ro
       - ./tests:/app/tests:ro
+      - ./dashboard:/app/dashboard:ro
     environment:
       PYTHONDEVMODE: "1"
