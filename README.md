@@ -19,7 +19,7 @@
 
 ## 📌 Overview
 
-AgentWeather forecasts **six weather and air-quality metrics** for one city over the next 24 hours. It runs as a fully automated pipeline: hourly data collection, feature engineering, daily model training and a public dashboard. Four agents in a single LangGraph graph turn the forecasts into alerts and reports, and every decision they make is logged.
+AgentWeather forecasts **six weather and air-quality metrics** for one city over the next 24 hours. When credentials and repository secrets are configured, GitHub Actions automates hourly data collection, scheduled model training, and forecast generation. The Streamlit dashboard can run locally or in Docker; no hosted dashboard is currently configured. Four agents in a single LangGraph graph turn forecasts into alerts and reports, and every decision they make is logged.
 
 | Metric | Output | Unit |
 |---|---|---|
@@ -54,7 +54,7 @@ AgentWeather forecasts **six weather and air-quality metrics** for one city over
 | Explainability | SHAP |
 | Agents | LangGraph + Groq LLM API |
 | Orchestration | GitHub Actions (hourly + daily cron, drift-triggered dispatch) |
-| Dashboard | Streamlit Community Cloud |
+| Dashboard | Streamlit (local or Docker) |
 
 ## 🤖 Agentic Layer
 
@@ -183,14 +183,27 @@ GitHub runs scheduled workflows only from the default branch (`main`), so the ho
 
 ## 🐳 Docker
 
-Docker gives a reproducible environment for the pipeline code and the test suite. Hopsworks stays the managed Feature Store and GitHub Actions stays the scheduler, so there is no local database or cron container. The dashboard and agent services will be added to Compose when those components exist.
+Docker Compose runs the API, Streamlit dashboard, and one-shot pipeline from a
+shared non-root application image. The API and dashboard are bound to loopback
+only because the API has no authentication; put an authenticated reverse proxy
+in front of them before exposing them beyond the local machine. Hopsworks remains
+the managed Feature Store and GitHub Actions remains the scheduler. With the
+default `FEATURE_STORE_BACKEND=local`, all three services share a named Parquet
+volume; set it to `hopsworks` in `.env` to use the remote Feature Store instead.
+
+**Security gate:** the current Hopsworks 5.2.5 dependency constraint resolves
+`fsspec` below 2025.12, while `pip-audit` reports `PYSEC-2026-4217` for that
+compatible release. The fixed `fsspec` release is outside Hopsworks' declared
+range. CI intentionally fails the application dependency audit until the
+upstream constraint is fixed or a supported replacement is chosen; do not
+deploy this pipeline image while that finding remains.
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | Multi-stage build: `runtime` (slim, non-root, no torch) and `test` (adds pytest + ruff) |
-| `docker-compose.yml` | `pipeline` service (one-shot CLI) and `test` service (profile `test`) |
+| `Dockerfile` | Multi-stage build: `runtime` (slim, non-root) and `test` (adds pytest + ruff) |
+| `docker-compose.yml` | `api`, `dashboard`, one-shot `pipeline`, and `test` (profile `test`) services |
 | `docker-compose.dev.yml` | Development override: mounts local source so edits apply without rebuilding |
-| `requirements-pipeline.txt` | Image dependencies: ingestion, features, Hopsworks client |
+| `requirements-pipeline.txt`, `requirements-service.txt` | Image dependencies; Torch is omitted, so Docker training skips the optional LSTM family |
 | `.dockerignore` | Whitelist; `.env`, `.venv`, `.git` and data never enter the build |
 
 **Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL 2 backend on Windows) with Compose v2.24 or newer. Check with `docker compose version`.
@@ -201,24 +214,31 @@ All commands below run from the repository root in Windows PowerShell:
 
 ```powershell
 # Build
-docker compose build                       # pipeline image
-docker compose --profile test build        # pipeline + test images
+docker compose build                       # application image
+docker compose --profile test build        # application + test images
 
-# Run
-docker compose run --rm pipeline check-config   # loaded settings (secrets shown only as set/unset)
-docker compose run --rm pipeline collect        # one live collection run, prints a summary
+# Start the API and dashboard
+docker compose up --build -d api dashboard
+# Dashboard: http://127.0.0.1:8501
+# API docs:  http://127.0.0.1:8000/docs
+# Health:    http://127.0.0.1:8000/health and /ready
+
+# Run a one-shot pipeline command
+docker compose run --rm pipeline check-config   # settings shown only as set/unset
+docker compose run --rm pipeline collect        # one live collection run
 
 # Tests (ruff + pytest inside the container)
 docker compose --profile test run --rm test
 
 # Development: use local source without rebuilding
 docker compose -f docker-compose.yml -f docker-compose.dev.yml run --rm pipeline collect
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d api dashboard
 docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile test run --rm test
 
 # Logs and cleanup
-docker compose logs pipeline               # logs of containers started with `up`
+docker compose logs api dashboard          # service logs
 docker compose down --remove-orphans       # stop and remove containers and network
-docker image rm agentweather-pipeline:local agentweather-test:local
+docker image rm agentweather-app:local agentweather-test:local
 ```
 
 `run --rm` prints output directly and removes the container afterwards. To keep a container for `docker compose logs`, use `docker compose up pipeline` instead.
@@ -232,6 +252,7 @@ docker image rm agentweather-pipeline:local agentweather-test:local
 | `env_file ... required` / unknown `path` key | Compose is older than v2.24. Update Docker Desktop. |
 | Code changes not picked up | Rebuild (`docker compose build`) or use the `docker-compose.dev.yml` override. |
 | `source openweather: error` | Check the key in `.env`. Error details are hidden on purpose because they can contain the request URL. |
+| Dashboard shows no forecasts | Run ingestion and agents against a configured local or Hopsworks Feature Store. |
 | Slow first build | `hopsworks[python]` pulls pyarrow and deltalake. Later builds reuse the cached layer. |
 
 ## 🧪 Testing
@@ -279,10 +300,9 @@ AgentWeather-AI/
 
 | Workflow | Trigger | Purpose |
 |---|---|---|
-| `ci.yml` | Push / PR to `dev`, `staging`, `main` | Lint (ruff) + tests (pytest) |
-| `feature-pipeline.yml` | Hourly cron | Ingest → features → agent graph |
-| `training-pipeline.yml` | Daily cron + drift dispatch | Train, evaluate, register |
-| `backfill.yml` | Manual | Historical backfill |
+| `ci.yml` | Push / PR to `dev`, `staging`, `main` | Dependency audit, Ruff, coverage tests, Compose validation/build and container smoke tests |
+| `feature-pipeline.yml` | Hourly ingest, daily gap repair, manual | Ingest → features → labels → agent graph |
+| `training-pipeline.yml` | Daily cron, drift dispatch, manual | Train, evaluate, register, run agents and save reports |
 
 ![Branching strategy](docs/diagrams/branching.svg)
 
@@ -290,15 +310,19 @@ Work happens on `feature/*` branches cut from **`dev`**. Each release candidate 
 
 ## 🗺️ Roadmap
 
-- [x] Project setup, environment, plan and architecture
-- [ ] Data ingestion, fusion and imputation
-- [ ] Hopsworks feature pipeline + historical backfill
-- [ ] EDA
-- [ ] Model training, evaluation, registry gate and SHAP
-- [ ] LangGraph agents with LLM fallbacks and logging
-- [ ] GitHub Actions automation
-- [ ] Streamlit dashboard deployment
-- [ ] Final report
+The implementation for ingestion, feature engineering, training, registry, monitoring,
+agents, API, dashboard, automation and Compose is present. Release readiness is still
+blocked on:
+
+- [ ] Resolve the Hopsworks `fsspec` compatibility/security conflict without suppressing the audit.
+- [ ] Pass the Docker image build and container health checks in CI.
+- [ ] Verify a live Hopsworks write/read, model promotion, forecast-to-agent-to-API flow, and hosted dashboard.
+
+Passing unit or mocked integration tests does not establish that the managed-service
+or deployment flow has been verified.
+
+The exact release evidence and remaining external actions are recorded in
+[`docs/RELEASE_READINESS.md`](docs/RELEASE_READINESS.md).
 
 ## 📄 License
 

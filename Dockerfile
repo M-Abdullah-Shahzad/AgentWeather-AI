@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# AgentWeather pipeline image.
-#   runtime (default): slim, non-root, runtime dependencies only
+# AgentWeather application image.
+#   runtime (default): slim, non-root, application dependencies only
 #   test:              runtime + pytest/ruff + tests, used by `docker compose --profile test`
 # Secrets are never baked in: .dockerignore whitelists source files only, and
 # settings come from the environment at run time (env_file: .env in compose).
@@ -13,12 +13,15 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends binutils \
  && rm -rf /var/lib/apt/lists/*
 RUN python -m venv --without-pip /opt/venv
-COPY requirements-pipeline.txt /tmp/
+COPY requirements-pipeline.txt requirements-service.txt /tmp/
 # The pip cache lives in a BuildKit cache mount, so it speeds up rebuilds without
 # entering the image. The base image's pip installs into the venv (no pip inside it).
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip --python /opt/venv/bin/python install -r /tmp/requirements-pipeline.txt
-# Size trims that do not change behaviour: bundled test suites of
+    pip --python /opt/venv/bin/python install \
+        -r /tmp/requirements-pipeline.txt \
+        -r /tmp/requirements-service.txt
+# Torch is intentionally omitted: training skips the optional LSTM family when
+# Torch is unavailable. Size trims that do not change behaviour: bundled test suites of
 # pandas/numpy/pyarrow and debug symbols in compiled extensions (hopsworks[python]
 # pulls pyarrow, deltalake and librdkafka, which ship unstripped).
 RUN cd /opt/venv/lib/python3.13/site-packages \
@@ -38,6 +41,7 @@ RUN groupadd --system --gid 10001 app \
 COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
 COPY --chown=app:app agentweather/ ./agentweather/
+COPY --chown=app:app dashboard/ ./dashboard/
 USER app
 ENTRYPOINT ["python", "-m", "agentweather.cli"]
 CMD ["check-config"]
@@ -52,4 +56,4 @@ COPY --chown=app:app pyproject.toml ./
 COPY --chown=app:app tests/ ./tests/
 USER app
 ENTRYPOINT []
-CMD ["sh", "-c", "ruff check . && pytest --cov=agentweather --cov-report=term-missing"]
+CMD ["sh", "-c", "ruff check . && pytest --cov=agentweather --cov=dashboard --cov-report=term-missing"]

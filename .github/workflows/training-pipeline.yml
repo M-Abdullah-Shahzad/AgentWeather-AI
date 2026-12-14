@@ -1,0 +1,85 @@
+name: Training pipeline
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  repository_dispatch:
+    types: [drift-detected]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Training mode
+        type: choice
+        default: full
+        options:
+          - full
+          - fast
+
+permissions:
+  contents: read
+
+concurrency:
+  group: training-pipeline
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      FEATURE_STORE_BACKEND: hopsworks
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      CITY_NAME: ${{ vars.CITY_NAME }}
+      CITY_LAT: ${{ vars.CITY_LAT }}
+      CITY_LON: ${{ vars.CITY_LON }}
+      TRAIN_MODE: ${{ inputs.mode || 'full' }}
+      LOCAL_DATA_DIR: data
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-pipeline.txt
+      - name: Install pipeline dependencies
+        run: python -m pip install -r requirements-pipeline.txt
+      - name: Validate required settings
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+        run: |
+          missing=""
+          for name in CITY_LAT CITY_LON HOPSWORKS_PROJECT HOPSWORKS_API_KEY; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository variables/secrets:$missing"
+            exit 1
+          fi
+          python -m agentweather.cli check-config > /dev/null
+      - name: Train full model suite
+        if: env.TRAIN_MODE == 'full'
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+        run: python -m agentweather.cli train
+      - name: Train reduced smoke suite
+        if: env.TRAIN_MODE == 'fast'
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+        run: python -m agentweather.cli train --fast
+      - name: Run weather intelligence agents
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GH_DISPATCH_TOKEN: ${{ secrets.GH_DISPATCH_TOKEN }}
+          GH_REPOSITORY: ${{ github.repository }}
+        run: python -m agentweather.cli agent-run
+      - name: Save training reports and artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: training-runs-${{ github.run_id }}
+          path: data/models/runs/
+          if-no-files-found: error
+          retention-days: 30
