@@ -159,6 +159,27 @@ GitHub runs scheduled workflows only from the default branch (`main`), so the ho
 
 **Not yet verified on a live Hopsworks project.** The client calls are checked against hopsworks 5.2.5, and the pipelines are tested against an in-memory store. The real write-to-read latency, the upsert behaviour on Delta groups, and the per-insert materialisation jobs on the free tier are checked by the integration test (`RUN_HOPSWORKS_INTEGRATION=1`). Run it once credentials exist, and set `DELAY_GRACE_HOURS` above the latency it reports.
 
+## HTTP API
+
+The FastAPI service reads forecasts and monitoring records from the configured
+Feature Store. Start it locally with:
+
+```powershell
+uvicorn agentweather.api.app:app --host 127.0.0.1 --port 8000
+```
+
+`/health` is a liveness check; `/ready` checks Feature Store access. The read
+endpoints are `/api/v1/forecasts`, `/api/v1/alerts`,
+`/api/v1/reports/latest`, `/api/v1/monitoring/drift`,
+`/api/v1/agents/calls`, and `/api/v1/agents/failures`. List endpoints support
+documented filters, time bounds, and a maximum `limit` of 1,000. Interactive
+API documentation is available at `/docs`.
+
+The API is unauthenticated and is intended for local or trusted-network use.
+Keep it bound to loopback or put an authenticated reverse proxy in front of it;
+agent execution remains under pipeline scheduling and cannot be triggered by an
+HTTP request.
+
 ## 🐳 Docker
 
 Docker gives a reproducible environment for the pipeline code and the test suite. Hopsworks stays the managed Feature Store and GitHub Actions stays the scheduler, so there is no local database or cron container. The dashboard and agent services will be added to Compose when those components exist.
