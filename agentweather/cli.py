@@ -214,6 +214,20 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_agents(s: Settings) -> int:
+    from agentweather.agents.graph import run_weather_graph
+
+    state = run_weather_graph(s, _store(s))
+    print(
+        f"agent_run={state['run_id']} forecasts={len(state['forecasts'])} "
+        f"alerts={len(state['alerts'])} report={'yes' if state.get('report') else 'no'} "
+        f"drift={state['drift_detected']}"
+    )
+    for note in state.get("monitoring_notes", []):
+        print(f"monitoring note: {note}")
+    return 0
+
+
 def _date(text: str) -> date:
     return date.fromisoformat(text)
 
@@ -232,6 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     bf.add_argument("--days", type=int, default=30)
     gaps = sub.add_parser("check-gaps")
     gaps.add_argument("--days", type=int, default=30)
+    sub.add_parser("agent-run")
     tr = sub.add_parser("train")
     tr.add_argument("--fast", action="store_true", help="small grids (smoke runs)")
     tr.add_argument("--targets", help="comma-separated subset, e.g. aqi,temperature_c")
@@ -259,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         "backfill": lambda: cmd_backfill(s, args),
         "check-gaps": lambda: cmd_check_gaps(s, args.days),
         "train": lambda: cmd_train(s, args),
+        "agent-run": lambda: cmd_agents(s),
     }
     try:
         return commands[args.command]()
