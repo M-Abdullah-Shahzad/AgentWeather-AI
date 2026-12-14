@@ -38,6 +38,7 @@ RUN groupadd --system --gid 10001 app \
 COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
 COPY --chown=app:app agentweather/ ./agentweather/
+COPY --chown=app:app dashboard/ ./dashboard/
 USER app
 ENTRYPOINT ["python", "-m", "agentweather.cli"]
 CMD ["check-config"]
@@ -52,4 +53,4 @@ COPY --chown=app:app pyproject.toml ./
 COPY --chown=app:app tests/ ./tests/
 USER app
 ENTRYPOINT []
-CMD ["sh", "-c", "ruff check . && pytest --cov=agentweather --cov-report=term-missing"]
+CMD ["sh", "-c", "ruff check . && pytest --cov=agentweather --cov=dashboard --cov-report=term-missing"]
