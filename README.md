@@ -40,6 +40,7 @@ AgentWeather forecasts **six weather and air-quality metrics** for one city over
 - **LLM fallbacks:** primary model → backup model → deterministic template, so the system still produces output when the LLM is unavailable.
 - **Full observability:** forecast ledger, LLM call log, failure log and drift log, all stored in the Feature Store.
 - **Explainability:** SHAP explanations for each forecast, shown on the dashboard.
+- **Monitoring:** PSI/KS data drift, matured-forecast model drift, source freshness, missingness and physical-range checks.
 
 ## 🏗️ Architecture
 
@@ -66,15 +67,36 @@ AgentWeather forecasts **six weather and air-quality metrics** for one city over
 | **Weather Report Agent** | Daily, and after any new alert | Writes one news-style weather report from the forecasts and alerts |
 | **Drift Agent** | Every run | Checks **data drift** (live features vs training features) and **model drift** (recent error vs validation error); above the threshold it logs the event, alerts the team and dispatches a retraining run |
 
+Run the graph after ingestion with `python -m agentweather.cli agent-run`. It writes
+the 24-hour Forecast Ledger, audience-specific alerts, conditional daily/alert reports,
+LLM attempt/failure logs, drift events, and the shared graph state to the configured
+Feature Store. The deterministic alert/report templates remain available if both Groq
+models fail or no Groq key is configured.
+
 ## 📊 Dashboard
 
-> 🔗 **Live URL:** _coming soon (deployed on Streamlit Community Cloud)_
-
-- 24-hour forecasts for all six metrics and the news-style weather report
+- Run the dashboard locally with `streamlit run dashboard/app.py` after starting
+  the API. Set `AGENTWEATHER_API_URL` when the API is not at `127.0.0.1:8000`.
+- 24-hour charts and latest values for all forecast outputs, plus the weather report
 - **Agent Activity** panel with live alerts by audience
 - Exploratory data analysis for every metric
-- SHAP explanations
-- Drift events, model metrics and failed agent calls
+- SHAP explanations and grounded weather chat (Groq is optional; deterministic
+  stored-data answers are used when it is unavailable)
+- Drift events, training metrics, provider latency and failed agent calls
+
+## HTTP API
+
+The FastAPI service reads the persisted forecast and monitoring ledgers from the
+configured Feature Store. Start it with
+`uvicorn agentweather.api.app:app --host 0.0.0.0 --port 8000`. `/health` is a
+liveness check; `/ready` checks Feature Store availability. The versioned read
+endpoints are `/api/v1/forecasts`,
+`/api/v1/alerts`, `/api/v1/reports/latest`, and `/api/v1/monitoring/drift`.
+Agent activity is available at `/api/v1/agents/calls` and
+`/api/v1/agents/failures`. Forecast, alert, activity, and drift queries accept
+optional filters and time bounds; result limits are capped at 1,000. Agent runs
+remain under pipeline scheduling rather than being triggered by an unauthenticated
+HTTP request.
 
 ## 🚀 Quick Start
 

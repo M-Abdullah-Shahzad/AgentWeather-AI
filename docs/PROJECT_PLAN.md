@@ -244,7 +244,7 @@ START → load_state → forecast_agent → alert_agent ─┬─ (new alert or 
 | Workflow | Trigger | Job |
 |---|---|---|
 | `ci.yml` | Push / PR to `dev`, `staging`, `main` | Ruff + pytest |
-| `feature-pipeline.yml` | `cron: '5 * * * *'` + manual (`ingest`, `check-hopsworks`, `check-gaps`, `backfill-fill-gaps`) | Ingest → features → labels (agent graph added in M5) |
+| `feature-pipeline.yml` | `cron: '5 * * * *'` + manual (`ingest`, `check-hopsworks`, `check-gaps`, `backfill-fill-gaps`) | Ingest → features → labels (M6 adds the agent graph) |
 | `training-pipeline.yml` | `cron: '30 2 * * *'`, `repository_dispatch: drift-detected`, manual | Train, evaluate, register |
 
 All secrets come from repository secrets. Actions are pinned to commit SHAs and each workflow gets least-privilege `permissions:`.
@@ -301,8 +301,8 @@ Scheduled workflows run on the default branch (`main`) only.
 | M4 | `feature/registry` | Model registry (local + Hopsworks), champion gate, inference service | Registry gate, compatibility and loading tests |
 | M5 | `feature/monitoring` | SHAP explanations, data/prediction drift, staleness, source health | Explanation, drift and monitoring tests |
 | M6 | `feature/agents` | LangGraph multi-agent assistant with Groq and deterministic fallbacks | Routing, failure, fallback and no-fabrication tests |
-| M7 | `feature/api` | FastAPI backend | Endpoint success/failure tests |
-| M8 | `feature/dashboard` | Streamlit dashboard | `AppTest` per page with fixture data |
+| M7 | `feature/api` | FastAPI read API for forecasts, alerts, reports, drift, agent activity, health and readiness | Endpoint success/failure, filtering and bounds tests |
+| M8 | `feature/dashboard` | Forecast, agent activity, EDA, SHAP, monitoring and grounded AI chat dashboard | `AppTest` per section with fixture data |
 | M9 | `feature/automation` | Scheduled ingestion, retraining, registry updates, security checks | Workflow tests, dry runs |
 | M10 | `feature/deployment` | Docker Compose services (API, dashboard, pipeline) | Compose up, health checks |
 | M11 | `docs/release` | End-to-end verification and final documentation | Full-flow checks |
