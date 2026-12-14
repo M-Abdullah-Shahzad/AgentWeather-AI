@@ -181,7 +181,124 @@ INGESTION_LOG = FeatureGroupSpec(
     "and write-to-read visibility latency.",
 )
 
-FEATURE_GROUPS = (RAW_OBSERVATIONS, WEATHER_FEATURES, WEATHER_TARGETS, INGESTION_LOG)
+FORECASTS = FeatureGroupSpec(
+    name="forecasts",
+    version=1,
+    primary_key=("run_id", "metric", "target_ts"),
+    event_time="target_ts",
+    columns=(
+        ("run_id", "string"),
+        ("metric", "string"),
+        ("target_ts", "timestamp"),
+        ("horizon", "int"),
+        ("value", "float"),
+        ("forecast_at", "timestamp"),
+        ("model", "string"),
+        ("model_version", "string"),
+        ("shared_state", "string"),
+    ),
+    description="Forecast Ledger: immutable model predictions and shared agent state.",
+)
+
+ALERTS = FeatureGroupSpec(
+    name="alerts",
+    version=1,
+    primary_key=("alert_id",),
+    event_time="created_at",
+    columns=(
+        ("alert_id", "string"),
+        ("created_at", "timestamp"),
+        ("metric", "string"),
+        ("level", "string"),
+        ("audience", "string"),
+        ("message", "string"),
+        ("rule_id", "string"),
+    ),
+    description="Rule-triggered weather alerts, by severity and audience.",
+)
+
+WEATHER_REPORTS = FeatureGroupSpec(
+    name="weather_reports",
+    version=1,
+    primary_key=("report_id",),
+    event_time="created_at",
+    columns=(
+        ("report_id", "string"),
+        ("created_at", "timestamp"),
+        ("text", "string"),
+        ("model", "string"),
+        ("fallback", "bool"),
+    ),
+    description="Generated daily weather reports and fallback status.",
+)
+
+AGENT_CALL_LOG = FeatureGroupSpec(
+    name="agent_call_log",
+    version=1,
+    primary_key=("call_id",),
+    event_time="called_at",
+    columns=(
+        ("call_id", "string"),
+        ("called_at", "timestamp"),
+        ("agent", "string"),
+        ("prompt", "string"),
+        ("response", "string"),
+        ("latency_ms", "float"),
+        ("status", "string"),
+        ("model", "string"),
+    ),
+    description="Every LLM call with prompt, response, latency, model and status.",
+)
+
+AGENT_FAILURE_LOG = FeatureGroupSpec(
+    name="agent_failure_log",
+    version=1,
+    primary_key=("call_id",),
+    event_time="failed_at",
+    columns=(
+        ("call_id", "string"),
+        ("failed_at", "timestamp"),
+        ("agent", "string"),
+        ("error_type", "string"),
+        ("message", "string"),
+        ("fallback_used", "bool"),
+    ),
+    description="Failed LLM calls and whether deterministic fallback was used.",
+)
+
+DRIFT_LOG = FeatureGroupSpec(
+    name="drift_log",
+    version=1,
+    primary_key=("event_id",),
+    event_time="observed_at",
+    columns=(
+        ("event_id", "string"),
+        ("observed_at", "timestamp"),
+        ("metric", "string"),
+        ("drift_type", "string"),
+        ("score", "float"),
+        ("threshold", "float"),
+        ("action_taken", "string"),
+    ),
+    description="Data and model drift events, thresholds, and actions.",
+)
+
+OBSERVABILITY_GROUPS = (
+    FORECASTS,
+    ALERTS,
+    WEATHER_REPORTS,
+    AGENT_CALL_LOG,
+    AGENT_FAILURE_LOG,
+    DRIFT_LOG,
+)
+
+FEATURE_GROUPS = (
+    RAW_OBSERVATIONS,
+    WEATHER_FEATURES,
+    WEATHER_TARGETS,
+    INGESTION_LOG,
+    *OBSERVABILITY_GROUPS,
+)
 
 WEATHER_FV = FeatureViewSpec(
     name="weather_fv",
@@ -209,6 +326,12 @@ SCHEMA_FINGERPRINTS: dict[tuple[str, int], str] = {
     ("weather_features", 1): "3fee13bac8023676",
     ("weather_targets", 1): "99d85c2ad18ba1c0",
     ("ingestion_log", 1): "716cb85f48d9e6b4",
+    ("forecasts", 1): "a125298431577176",
+    ("alerts", 1): "affee56d891a5d5e",
+    ("weather_reports", 1): "db7020ed8b99de8e",
+    ("agent_call_log", 1): "46039d56446e8337",
+    ("agent_failure_log", 1): "c2765eaeec76f549",
+    ("drift_log", 1): "06aa7b10d769c500",
     ("weather_fv", 1): "06ccd00ae388dd74",
 }
 

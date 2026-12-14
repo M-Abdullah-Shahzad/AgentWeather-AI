@@ -1,6 +1,6 @@
 # Dependencies for the Docker pipeline image: ingestion, features and the Hopsworks
-# client. Deliberately excludes torch, shap, langgraph and streamlit; add them here
-# (or to a separate image) when those components are containerised.
+# client, daily training and SHAP explanations. Optional torch, LangGraph and
+# Streamlit services are installed by their corresponding runtime deployments.
 numpy>=2.1
 pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0
@@ -15,3 +15,4 @@ hopsworks[python]>=4.2
 scikit-learn>=1.5
 statsmodels>=0.14
 joblib>=1.4
+shap>=0.46

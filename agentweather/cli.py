@@ -180,6 +180,8 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
         config.targets = tuple(args.targets.split(","))
     result = run_training(features, config)
     out = save_run(result, features, Path(s.local_data_dir) / "models" / "runs")
+    from agentweather.training.explainability import explain_latest_forecast, save_explanation
+    from agentweather.training.models.tabular import TabularForecaster
     from agentweather.training.registry import open_model_registry
 
     registry = open_model_registry(s, Path(s.local_data_dir) / "models")
@@ -200,6 +202,10 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
                 f"{'promoted' if decision.get('promoted') else 'kept'} "
                 f"(score={score:.3f})"
             )
+        if isinstance(tr.model, TabularForecaster):
+            explanation = explain_latest_forecast(tr.model, features)
+            path = save_explanation(explanation, out / name / "explanation.json")
+            print(f"explanation {name}: {path}")
     for name, tr in result.results.items():
         metric = primary(tr.target)
         value = tr.test[tr.selected].overall[metric]

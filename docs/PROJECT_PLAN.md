@@ -75,6 +75,13 @@ Code: `agentweather/feature_store/` (specs, validation, backends) and `agentweat
 | `agent_failure_log` v1 | `call_id` | M5 | Failed LLM calls: error type, message, fallback used |
 | `drift_log` v1 | `event_id` | M5 | Time, metric, drift type (data/model), score, threshold, action taken |
 
+The local Feature Store stores the same observability groups as per-group Parquet
+files; each group is schema-fingerprinted and validated before upsert. `train`
+records its validation-gated champion version and a durable promotion decision,
+then writes a SHAP explanation for the selected tabular model's 24-hour output.
+The monitoring helpers report PSI/KS data drift, recent forecast RMSE drift,
+input freshness, duplicate timestamps, missingness and physical-range violations.
+
 **Why labels live in their own group.** A feature row the hourly run served with a complete window is never rewritten, so training sees exactly the features inference saw. Labels arrive 24 h later in `weather_targets`. A label is written only when its hour was observed, and each `target_*` value is blanked when any observation it depends on was imputed at the label hour (for example, the air source missed the hour while the weather source reported it). Otherwise a carried-forward value would become a label that equals the lag features and rewards persistence.
 
 **Feature view:** `weather_fv` v1 = `weather_features` (model features only) left-joined with `weather_targets` on `ts`; labels are the `target_*` columns. `window_complete`, `imputed_flags` and `target_imputed_flags` are helper columns, returned with the data but never model inputs. Rows without a label yet (newest 24 h) are used only for inference.
