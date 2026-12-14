@@ -1,8 +1,11 @@
+import json
 import sys
 
+import joblib
 import pytest
 
 from agentweather.config import Settings
+from agentweather.training.inference import load_champion, load_registered_champion
 from agentweather.training.registry import HopsworksModelRegistry, LocalModelRegistry
 
 
@@ -108,3 +111,71 @@ def test_hopsworks_registry_only_creates_a_better_model(tmp_path, monkeypatch):
     assert promoted["promoted"] is True
     assert mr.python.calls == 1
     assert model.saved
+
+
+def test_local_champion_loader_reads_promoted_version(tmp_path):
+    run = tmp_path / "run"
+    (run / "temperature_c").mkdir(parents=True)
+    joblib.dump({"model": "ridge"}, run / "temperature_c" / "model.joblib")
+    root = tmp_path / "models"
+    LocalModelRegistry(root).promote(
+        "temperature_c",
+        "ridge",
+        "rmse",
+        1.0,
+        run,
+        {"run_id": "run-1", "feature_contract": {"version": 1}},
+    )
+
+    model, entry = load_champion(str(root), "temperature_c")
+    assert model == {"model": "ridge"}
+    assert entry["version"] == "run-1"
+    with pytest.raises(KeyError, match="unknown forecast target"):
+        load_champion(str(root), "../outside")
+
+
+def test_hopsworks_champion_loader_downloads_model_artifact(tmp_path, monkeypatch):
+    model_dir = tmp_path / "downloaded"
+    model_dir.mkdir()
+    joblib.dump({"model": "hopsworks"}, model_dir / "model.joblib")
+    (model_dir / "metadata.json").write_text(
+        json.dumps({"model": "ridge", "run_id": "run-2"}), encoding="utf-8"
+    )
+
+    class Registered:
+        name = "agentweather-temperature_c"
+        version = 2
+        training_metrics = {"rmse": 1.2}
+
+        def download(self, local_path):
+            return str(model_dir)
+
+    class ModelRegistry:
+        def get_best_model(self, **kwargs):
+            assert kwargs == {
+                "name": "agentweather-temperature_c",
+                "metric": "rmse",
+                "direction": "min",
+            }
+            return Registered()
+
+    project = type(
+        "Project",
+        (),
+        {"get_model_registry": lambda self: ModelRegistry()},
+    )()
+    monkeypatch.setitem(
+        sys.modules,
+        "hopsworks",
+        type("Hopsworks", (), {"login": staticmethod(lambda **kwargs: project)})(),
+    )
+    settings = Settings(
+        _env_file=None,
+        feature_store_backend="hopsworks",
+        hopsworks_api_key="secret",
+        hopsworks_project="weather",
+    )
+
+    model, entry = load_registered_champion(settings, "temperature_c", tmp_path)
+    assert model == {"model": "hopsworks"}
+    assert entry["version"] == 2 and entry["model"] == "ridge"
