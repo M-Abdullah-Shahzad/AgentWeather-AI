@@ -1,0 +1,6 @@
+# Pipeline plus PyTorch (CPU), used by the scheduled workflows: the training run compares
+# the LSTM family, and the hourly run must be able to load an LSTM champion.
+# The Docker image leaves Torch out to stay small.
+--extra-index-url https://download.pytorch.org/whl/cpu
+-r requirements-pipeline.txt
+torch>=2.5

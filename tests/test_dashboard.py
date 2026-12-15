@@ -5,8 +5,8 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from agentweather.config import Settings
+from dashboard import assistant, ui
 from dashboard import data as dashboard_data
-from dashboard import views as dashboard_views
 from dashboard.assistant import answer_weather_question
 
 APP = Path(__file__).parents[1] / "dashboard" / "app.py"
@@ -81,16 +81,28 @@ FEATURES = pd.DataFrame(
         "window_complete": [True] * 48,
     }
 )
-REPORTS = [
+EVALUATIONS = [
     {
-        "run_id": "2026-04-01",
+        "run_id": run_id,
+        "trained_at": trained_at,
         "target": "temperature_c",
-        "model": "ridge",
-        "rmse": 1.0,
+        "model": model,
+        "selected": model == "ridge",
+        "production_ready": model == "ridge",
+        "primary_metric": "rmse",
+        "validation_score": score,
+        "validation_relative": score / 2,
+        "test_score": score,
+        "test_skill": 1 - score / 2,
+        "rmse": score,
         "mae": 0.8,
-        "r2": 0.9,
-        "baseline_rmse": 2.0,
+        "r2": None if model == "persistence" else 0.9,
     }
+    for run_id, trained_at in (
+        ("20260401T000000Z", "2026-04-01T00:00:00Z"),
+        ("20260402T000000Z", "2026-04-02T00:00:00Z"),
+    )
+    for model, score in (("persistence", 2.0), ("ridge", 1.0))
 ]
 EXPLANATIONS = [
     {
@@ -109,12 +121,13 @@ def dashboard_data_fixtures(monkeypatch):
     values = {
         "load_forecasts": FORECASTS,
         "load_alerts": ALERTS,
+        "load_active_alerts": ALERTS,
         "load_latest_report": REPORT,
         "load_drift_events": DRIFT,
         "load_agent_calls": CALLS,
         "load_agent_failures": FAILURES,
         "load_features": FEATURES,
-        "load_model_reports": REPORTS,
+        "load_evaluations": EVALUATIONS,
         "load_explanations": EXPLANATIONS,
     }
     for name, value in values.items():
@@ -123,26 +136,117 @@ def dashboard_data_fixtures(monkeypatch):
         )
 
 
-@pytest.mark.parametrize(
-    "page",
-    [
-        "Forecast",
-        "Agent activity",
-        "EDA",
-        "Explainability",
-        "Monitoring",
-        "Assistant",
-    ],
-)
-def test_dashboard_sections_render_with_fixture_data(dashboard_data_fixtures, page):
-    app = AppTest.from_file(str(APP), default_timeout=10).run()
-    assert not app.exception
+PAGES = ["forecast", "alerts", "assistant", "history", "explain", "models", "drift"]
 
-    app.segmented_control(key="dashboard_page").set_value(page).run()
 
+def open_page(name):
+    app = AppTest.from_file(str(APP), default_timeout=30).run()
+    if name != "forecast":
+        app.switch_page(f"app_pages/{name}.py").run()
+    return app
+
+
+@pytest.mark.parametrize("page", PAGES)
+def test_pages_render_with_data(dashboard_data_fixtures, page):
+    app = open_page(page)
     assert not app.exception
     assert not app.error
-    assert app.header
+    assert app.title
+
+
+@pytest.mark.parametrize("page", PAGES)
+def test_pages_explain_what_to_do_without_data(dashboard_data_fixtures, monkeypatch, page):
+    for name in ("load_forecasts", "load_alerts", "load_active_alerts", "load_drift_events",
+                 "load_agent_calls", "load_agent_failures", "load_evaluations",
+                 "load_explanations"):
+        monkeypatch.setattr(dashboard_data, name, lambda: [])
+    monkeypatch.setattr(dashboard_data, "load_latest_report", lambda: None)
+    monkeypatch.setattr(dashboard_data, "load_features", lambda days: pd.DataFrame())
+    app = open_page(page)
+    assert not app.exception
+    assert not app.error
+    assert app.title
+
+
+@pytest.mark.parametrize("page", PAGES)
+def test_pages_survive_an_unavailable_store_without_leaking_details(
+    dashboard_data_fixtures, monkeypatch, page
+):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("secret-host")
+
+    for name in [n for n in dir(dashboard_data) if n.startswith("load_")]:
+        monkeypatch.setattr(dashboard_data, name, unavailable)
+    app = open_page(page)
+    assert not app.exception
+    if page != "assistant":  # loads data only once a question is asked
+        assert app.error
+    assert "secret-host" not in str([e.value for e in app.error])
+
+
+def test_old_forecast_is_labelled_as_old(dashboard_data_fixtures):
+    app = open_page("forecast")  # the fixture forecast is from April 2026
+    assert "pipeline may have stopped" in app.warning[0].value
+
+
+def test_current_value_is_the_nearest_hour_not_the_last(dashboard_data_fixtures):
+    metrics = {m.label: m.value for m in open_page("forecast").metric}
+    assert metrics["Temperature"] == "20.1 °C"
+
+
+def test_active_hazards_differ_from_alert_history(dashboard_data_fixtures, monkeypatch):
+    monkeypatch.setattr(dashboard_data, "load_active_alerts", lambda: [])
+    metrics = {m.label: m.value for m in open_page("alerts").metric}
+    assert metrics["Active hazards"] == "0"
+    assert metrics["Alerts issued"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("value", "name"), [(50.4, "Good"), (51, "Moderate"), (151, "Unhealthy"), (301, "Hazardous")]
+)
+def test_aqi_bands(value, name):
+    assert ui.band(ui.AQI_BANDS, value)[0] == name
+
+
+def test_every_model_input_has_a_readable_label():
+    from agentweather.training.dataset import FEATURES, HORIZON_FEATURES
+
+    labels = [ui.feature_label(name) for name in [*FEATURES, *HORIZON_FEATURES]]
+    assert not [label for label in labels if "_" in label]
+    assert len(set(labels)) == len(labels)
+    assert ui.feature_label("aqi_roll_mean_24h") == "Air quality index, 24 h mean"
+
+
+def test_data_comes_from_the_store_unless_an_api_is_configured(monkeypatch):
+    from agentweather.feature_store.store import MemoryStore
+
+    monkeypatch.setattr(dashboard_data, "_store", MemoryStore)
+    monkeypatch.delenv("AGENTWEATHER_API_URL", raising=False)
+    dashboard_data.load_forecasts.clear()
+    assert dashboard_data.load_forecasts() == []
+
+    requested = {}
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{"from": "api"}]
+
+    def get(url, params, timeout):
+        requested.update(url=url, params=params)
+        return Response()
+
+    monkeypatch.setenv("AGENTWEATHER_API_URL", "http://api:8000/")
+    monkeypatch.setattr(dashboard_data.requests, "get", get)
+    dashboard_data.load_forecasts.clear()
+    try:
+        assert dashboard_data.load_forecasts() == [{"from": "api"}]
+    finally:
+        dashboard_data.load_forecasts.clear()
+    assert requested["url"] == "http://api:8000/api/v1/forecasts"
+    assert requested["params"]["latest"] is True
 
 
 def test_load_features_reads_requested_utc_window(monkeypatch):
@@ -173,10 +277,10 @@ def test_assistant_fallback_uses_only_saved_weather_data():
         FORECASTS,
         ALERTS,
         REPORT,
-        Settings(groq_api_key=""),
+        Settings(_env_file=None),
     )
 
-    assert "temperature_c: 20.1 to 20.2 °C" in response
+    assert "Temperature: low 20.1 °C" in response and "high 20.2 °C" in response
     assert "Extreme heat is forecast" in response
     assert "Verified weather summary." in response
 
@@ -187,23 +291,65 @@ def test_assistant_does_not_make_up_values_without_context():
         [],
         [],
         None,
-        Settings(groq_api_key=""),
+        Settings(_env_file=None),
     )
 
     assert response == "No verified forecast, alert, or weather report is currently available."
+
+
+def test_assistant_tries_the_backup_model_and_logs_every_attempt(monkeypatch):
+    logged = {}
+    monkeypatch.setattr(
+        dashboard_data,
+        "log_llm_attempts",
+        lambda calls, failures: logged.update(calls=calls, failures=failures),
+    )
+    prompts = []
+
+    def llm(model, prompt):
+        prompts.append(prompt)
+        if model == "primary":
+            raise TimeoutError
+        return "It will be 20.2 °C."
+
+    settings = Settings(_env_file=None, llm_model="primary", llm_fallback_model="backup")
+    answer = answer_weather_question("How warm?", FORECASTS, ALERTS, REPORT, settings, llm)
+    assert answer == "It will be 20.2 °C."
+    assert [row["status"] for row in logged["calls"]] == ["error", "ok"]
+    assert {row["agent"] for row in logged["calls"]} == {"assistant"}
+    assert len(logged["failures"]) == 1
+    assert "How warm?" in prompts[0] and len(prompts[0]) < 5000
+
+
+def test_assistant_attempts_are_stored_in_the_call_log(monkeypatch):
+    from agentweather.agents.llm import call_with_fallback
+    from agentweather.feature_store.schemas import AGENT_CALL_LOG, AGENT_FAILURE_LOG
+    from agentweather.feature_store.store import MemoryStore
+
+    store = MemoryStore()
+    monkeypatch.setattr(dashboard_data, "_store", lambda: store)
+
+    def down(model, prompt):
+        raise TimeoutError
+
+    now = pd.Timestamp("2026-04-01 10:37", tz="UTC")
+    result = call_with_fallback(
+        Settings(_env_file=None), "run", "assistant", "prompt", "fallback", now, down
+    )
+    dashboard_data.log_llm_attempts(result.calls, result.failures)
+    assert result.text == "fallback" and result.fallback
+    assert len(store.read(AGENT_CALL_LOG)) == len(store.read(AGENT_FAILURE_LOG)) == 2
 
 
 def test_assistant_accepts_a_question_and_displays_its_answer(
     dashboard_data_fixtures, monkeypatch
 ):
     monkeypatch.setattr(
-        dashboard_views,
+        assistant,
         "answer_weather_question",
         lambda question, forecasts, alerts, report: "Grounded response",
     )
-    app = AppTest.from_file(str(APP), default_timeout=10).run()
-    app.segmented_control(key="dashboard_page").set_value("Assistant").run()
-
+    app = open_page("assistant")
     app.chat_input[0].set_value("What is forecast?").run()
 
     assert not app.exception

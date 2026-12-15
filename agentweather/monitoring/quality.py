@@ -7,6 +7,9 @@ import pandas as pd
 from agentweather.feature_store.schemas import RANGES
 from agentweather.features.schema import TS
 
+# AQICN has no history and reports irregularly, so gaps in it are expected
+OPTIONAL_COLUMNS = {"aqi_aqicn"}
+
 
 @dataclass(frozen=True)
 class QualityReport:
@@ -64,7 +67,11 @@ def assess_quality(
         not stale
         and duplicates == 0
         and not out_of_range
-        and all(value <= max_missing_fraction for value in missing.values())
+        and all(
+            value <= max_missing_fraction
+            for column, value in missing.items()
+            if column not in OPTIONAL_COLUMNS
+        )
     )
     return QualityReport(
         rows=len(frame),

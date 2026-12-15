@@ -1,0 +1,5 @@
+# API and dashboard dependencies layered onto requirements-pipeline.txt.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+streamlit>=1.68  # st.grid and st.echarts_chart
+plotly>=5.24

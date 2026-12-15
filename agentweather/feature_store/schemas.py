@@ -283,6 +283,45 @@ DRIFT_LOG = FeatureGroupSpec(
     description="Data and model drift events, thresholds, and actions.",
 )
 
+MODEL_EVALUATIONS = FeatureGroupSpec(
+    name="model_evaluations",
+    version=1,
+    primary_key=("run_id", "target", "model"),
+    event_time="trained_at",
+    columns=(
+        ("run_id", "string"),
+        ("trained_at", "timestamp"),
+        ("target", "string"),
+        ("model", "string"),
+        ("selected", "bool"),
+        ("production_ready", "bool"),
+        ("primary_metric", "string"),
+        ("validation_score", "float"),
+        ("validation_relative", "float"),
+        ("test_score", "float"),
+        ("test_skill", "float"),
+        ("rmse", "float"),
+        ("mae", "float"),
+        ("r2", "float"),
+    ),
+    description="Scores of every candidate model in every training run.",
+)
+
+MODEL_EXPLANATIONS = FeatureGroupSpec(
+    name="model_explanations",
+    version=1,
+    primary_key=("run_id", "target"),
+    event_time="trained_at",
+    columns=(
+        ("run_id", "string"),
+        ("trained_at", "timestamp"),
+        ("target", "string"),
+        ("model", "string"),
+        ("payload", "string"),
+    ),
+    description="SHAP explanation (JSON) of each selected model's latest forecast.",
+)
+
 OBSERVABILITY_GROUPS = (
     FORECASTS,
     ALERTS,
@@ -290,6 +329,8 @@ OBSERVABILITY_GROUPS = (
     AGENT_CALL_LOG,
     AGENT_FAILURE_LOG,
     DRIFT_LOG,
+    MODEL_EVALUATIONS,
+    MODEL_EXPLANATIONS,
 )
 
 FEATURE_GROUPS = (
@@ -332,6 +373,8 @@ SCHEMA_FINGERPRINTS: dict[tuple[str, int], str] = {
     ("agent_call_log", 1): "46039d56446e8337",
     ("agent_failure_log", 1): "c2765eaeec76f549",
     ("drift_log", 1): "06aa7b10d769c500",
+    ("model_evaluations", 1): "3c7220854c97de23",
+    ("model_explanations", 1): "4baf31c636850580",
     ("weather_fv", 1): "06ccd00ae388dd74",
 }
 

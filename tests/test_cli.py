@@ -167,3 +167,13 @@ def test_train_reads_the_store_and_writes_artifacts(monkeypatch, tmp_path, capsy
     if metadata["family"] == "machine_learning":
         assert (runs[0] / "temperature_c" / "explanation.json").exists()
     assert (tmp_path / "data" / "models" / "registry.json").exists()
+
+    # A dashboard on another machine only has the store, so results must be in it
+    from agentweather.api.queries import WeatherQueries
+
+    queries = WeatherQueries(LocalStore(tmp_path / "data" / "feature_store"))
+    evaluations = queries.evaluations()
+    assert {"persistence", "ridge"} <= {row["model"] for row in evaluations}
+    assert sum(row["selected"] for row in evaluations) == 1
+    if metadata["family"] == "machine_learning":
+        assert queries.explanations()[0]["target"] == "temperature_c"

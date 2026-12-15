@@ -1,7 +1,7 @@
 """Statistical data and forecast-performance drift checks."""
 
 from dataclasses import asdict, dataclass
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 import numpy as np
 import pandas as pd
@@ -61,8 +61,9 @@ def compare_data(
     reference: pd.Series | np.ndarray,
     current: pd.Series | np.ndarray,
     psi_threshold: float = 0.2,
-    ks_alpha: float = 0.05,
 ) -> DriftResult:
+    """PSI decides. The KS p-value is reported only: with thousands of reference rows it
+    falls below 0.05 for differences far too small to matter."""
     ref, cur = _finite(reference, "reference"), _finite(current, "current")
     psi = population_stability_index(ref, cur)
     ks = ks_2samp(ref, cur)
@@ -71,9 +72,64 @@ def compare_data(
         drift_type="data",
         score=psi,
         threshold=psi_threshold,
-        drifted=psi >= psi_threshold or float(ks.pvalue) < ks_alpha,
+        drifted=psi >= psi_threshold,
         detail={"psi": psi, "ks_statistic": float(ks.statistic), "ks_pvalue": float(ks.pvalue)},
     )
+
+
+# Data drift compares the live week with the same season in the training data. Hourly
+# weather is autocorrelated, so even an ordinary week has a high PSI against its season;
+# the threshold is therefore what ordinary weeks of that season reach.
+LIVE_DAYS = 7
+SEASON_HALF_WIDTH_DAYS = 45
+NORMAL_WEEK_QUANTILE = 0.95
+MIN_LIVE_ROWS = 48
+MIN_REFERENCE_WEEKS = 8
+
+
+def _same_season(index: pd.DatetimeIndex, now: pd.Timestamp) -> np.ndarray:
+    distance = np.abs(index.dayofyear.to_numpy() - now.dayofyear)
+    return np.minimum(distance, 365 - distance) <= SEASON_HALF_WIDTH_DAYS
+
+
+def seasonal_data_drift(
+    features: pd.DataFrame,
+    columns: list[str],
+    now: pd.Timestamp,
+    train_start: pd.Timestamp,
+    train_end: pd.Timestamp,
+    psi_floor: float = 0.2,
+) -> tuple[list[DriftResult], list[str]]:
+    """Drift of the last 7 days per column, plus notes on columns that can't be judged.
+
+    `features` is indexed by UTC hour. The threshold per column is the larger of
+    `psi_floor` and the 95th percentile of the PSI of past weeks in the same season."""
+    week = pd.Timedelta(LIVE_DAYS, unit="D")
+    live = features[(features.index > now - week) & (features.index <= now)]
+    last_reference = min(train_end, now - week)
+    reference = features[(features.index >= train_start) & (features.index <= last_reference)]
+    reference = reference[_same_season(reference.index, now)]
+    results, skipped = [], []
+    for column in columns:
+        cur, ref = live[column].dropna(), reference[column].dropna()
+        weeks = [
+            block
+            for _, block in ref.groupby(ref.index.floor(f"{LIVE_DAYS}D"))
+            if len(block) >= LIVE_DAYS * 12
+        ]
+        if len(cur) < MIN_LIVE_ROWS or len(weeks) < MIN_REFERENCE_WEEKS:
+            skipped.append(column)
+            continue
+        normal = np.quantile(
+            [population_stability_index(ref, block) for block in weeks], NORMAL_WEEK_QUANTILE
+        )
+        results.append(compare_data(column, ref, cur, max(psi_floor, float(normal))))
+    notes = (
+        [f"insufficient history for data drift comparison: {', '.join(skipped)}"]
+        if skipped
+        else []
+    )
+    return results, notes
 
 
 def compare_model_error(
@@ -121,7 +177,12 @@ def record_drift(
     rows = pd.DataFrame(
         [
             {
-                "event_id": str(uuid4()),
+                # Deterministic, so a re-run of the same hour replaces its events
+                "event_id": str(
+                    uuid5(
+                        NAMESPACE_URL, f"{now.isoformat()}:{result.drift_type}:{result.metric}"
+                    )
+                ),
                 "observed_at": now,
                 "metric": result.metric,
                 "drift_type": result.drift_type,

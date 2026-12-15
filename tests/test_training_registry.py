@@ -1,12 +1,20 @@
 import json
 import sys
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import joblib
 import pytest
 
 from agentweather.config import Settings
+from agentweather.training import inference
 from agentweather.training.inference import load_champion, load_registered_champion
-from agentweather.training.registry import HopsworksModelRegistry, LocalModelRegistry
+from agentweather.training.registry import (
+    HopsworksModelRegistry,
+    Incumbent,
+    LocalModelRegistry,
+    decide,
+)
 
 
 def test_registry_gate_promotes_better_and_rejects_worse(tmp_path):
@@ -80,14 +88,17 @@ def test_hopsworks_registry_only_creates_a_better_model(tmp_path, monkeypatch):
         def __init__(self, incumbent_score):
             self.incumbent_score = incumbent_score
 
-        def get_best_model(self, **kwargs):
-            if self.incumbent_score is None:
-                return None
-            return type(
-                "Incumbent",
-                (),
-                {"training_metrics": {"rmse": self.incumbent_score}, "version": 1},
-            )()
+        def get_models(self, name):
+            assert name == "agentweather-aqi"
+            versions = [(1, 0.1), (2, self.incumbent_score)]  # version 2 is the champion
+            return [
+                SimpleNamespace(
+                    version=version,
+                    training_metrics={"rmse": score},
+                    description='{"model": "ridge"}',
+                )
+                for version, score in versions
+            ]
 
     mr = Registry(1.0)
     project = type("Project", (), {"get_model_registry": lambda self: mr})()
@@ -151,13 +162,10 @@ def test_hopsworks_champion_loader_downloads_model_artifact(tmp_path, monkeypatc
             return str(model_dir)
 
     class ModelRegistry:
-        def get_best_model(self, **kwargs):
-            assert kwargs == {
-                "name": "agentweather-temperature_c",
-                "metric": "rmse",
-                "direction": "min",
-            }
-            return Registered()
+        def get_models(self, name):
+            assert name == "agentweather-temperature_c"
+            older = SimpleNamespace(version=1, training_metrics={"rmse": 0.1})
+            return [older, Registered()]
 
     project = type(
         "Project",
@@ -179,3 +187,45 @@ def test_hopsworks_champion_loader_downloads_model_artifact(tmp_path, monkeypatc
     model, entry = load_registered_champion(settings, "temperature_c", tmp_path)
     assert model == {"model": "hopsworks"}
     assert entry["version"] == 2 and entry["model"] == "ridge"
+
+
+NOW = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def test_champion_from_an_easy_period_is_rescored_on_the_candidate_folds():
+    lucky = Incumbent("sarimax", 0.40, NOW - timedelta(days=3))
+    assert decide(lucky, "ridge", 0.55, None, NOW)[0] is False
+    promoted, score, _ = decide(lucky, "ridge", 0.55, {"sarimax": 0.70, "ridge": 0.55}, NOW)
+    assert promoted and score == 0.70
+    assert decide(lucky, "ridge", 0.55, {"sarimax": 0.50, "ridge": 0.55}, NOW)[0] is False
+
+
+def test_same_model_is_refreshed_only_when_better_or_old():
+    recent = Incumbent("ridge", 0.50, NOW - timedelta(days=3))
+    old = Incumbent("ridge", 0.50, NOW - timedelta(days=31))
+    assert decide(recent, "ridge", 0.52, {"ridge": 0.52}, NOW)[0] is False
+    assert decide(recent, "ridge", 0.49, {"ridge": 0.49}, NOW)[0] is True
+    assert decide(old, "ridge", 0.52, {"ridge": 0.52}, NOW)[0] is True
+
+
+def test_champion_saved_with_a_raw_score_is_compared_on_the_relative_one(tmp_path):
+    run = tmp_path / "run"
+    (run / "aqi").mkdir(parents=True)
+    (run / "aqi" / "model.joblib").write_bytes(b"model")
+    registry = LocalModelRegistry(tmp_path / "models")
+    registry.promote(
+        "aqi", "ridge", "rmse", 41.3, run,
+        {"run_id": "legacy", "validation_relative_to_persistence": 0.71},
+    )
+    metric = "rmse_vs_persistence"
+    assert not registry.promote("aqi", "ridge", metric, 0.80, run, {"run_id": "b"}).promoted
+    assert registry.promote("aqi", "ridge", metric, 0.70, run, {"run_id": "c"}).promoted
+
+
+def test_model_needing_a_missing_package_says_what_to_install(monkeypatch, tmp_path):
+    def load(path):
+        raise ModuleNotFoundError("No module named 'torch'", name="torch")
+
+    monkeypatch.setattr(inference.joblib, "load", load)
+    with pytest.raises(RuntimeError, match="requirements-training.txt"):
+        inference._load_model(tmp_path / "model.joblib", "aqi")

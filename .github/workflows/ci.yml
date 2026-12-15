@@ -29,10 +29,23 @@ jobs:
           cache-dependency-path: requirements-ci.txt
       - name: Install CI deps
         run: python -m pip install -r requirements-ci.txt
+      - name: Audit dependencies
+        # Audits every file before failing, so one finding does not hide another
+        run: |
+          failed=0
+          for file in requirements-ci.txt requirements.txt requirements-pipeline.txt \
+            requirements-service.txt requirements-training.txt; do
+            echo "== $file"
+            pip-audit -r "$file" || failed=1
+          done
+          exit "$failed"
+      # Lint and tests still report when the audit fails; the job fails either way
       - name: Lint
+        if: ${{ !cancelled() }}
         run: ruff check .
       - name: Test
-        run: pytest --cov=agentweather --cov-report=term-missing
+        if: ${{ !cancelled() }}
+        run: pytest --cov=agentweather --cov=dashboard --cov-report=term-missing
 
   docker:
     # Validates the Docker setup. Builds locally on the runner; never pushes images.

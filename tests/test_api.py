@@ -238,3 +238,31 @@ def test_api_accepts_timezone_aware_datetime_parameter(api):
         },
     )
     assert response.status_code == 200
+
+
+def test_active_alerts_exclude_hazards_that_are_over(api, tmp_path):
+    from tests.test_agents import _agents
+
+    client, store = api
+    now = pd.Timestamp.now(tz="UTC").floor("h").tz_localize(None)
+    hour = pd.Timedelta(1, unit="h")
+    _agents(tmp_path, store, overrides={"aqi": 180.0, "uv_index": 9.0})(now - 2 * hour)
+    _agents(tmp_path, store, overrides={"aqi": 180.0})(now - hour)
+
+    assert len(client.get("/api/v1/alerts").json()) == 6
+    active = client.get("/api/v1/alerts?active=true").json()
+    assert {row["rule_id"] for row in active} == {"aqi_unhealthy"}
+    assert len(client.get("/api/v1/alerts?active=true&audience=public").json()) == 1
+
+    latest = client.get("/api/v1/forecasts?latest=true&limit=1000").json()
+    assert len({row["run_id"] for row in latest}) == 1
+    assert len(latest) == 8 * 24
+
+
+def test_active_alerts_are_empty_when_the_agents_stopped(api, tmp_path):
+    from tests.test_agents import _agents
+
+    client, store = api
+    _agents(tmp_path, store, overrides={"aqi": 180.0})("2026-01-01 07:00")
+    assert len(client.get("/api/v1/alerts").json()) == 3
+    assert client.get("/api/v1/alerts?active=true").json() == []

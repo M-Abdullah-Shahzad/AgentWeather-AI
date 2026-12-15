@@ -95,6 +95,18 @@ def collect_live(s: Settings, now: pd.Timestamp | None = None) -> Collection:
     return c
 
 
+def collect_recent(s: Settings, now: pd.Timestamp, past_hours: int) -> Collection:
+    """The last `past_hours` hours from Open-Meteo, to recover hours no run collected.
+
+    Covers the days between the backfill cutoff and now, which would otherwise leave
+    the 24 h lag features empty (and forecasting impossible) after any outage."""
+    lat, lon = _require_location(s)
+    c = Collection(max_ts=now)
+    c.add("openmeteo_weather", lambda: openmeteo.fetch_recent_weather(lat, lon, past_hours))
+    c.add("openmeteo_air", lambda: openmeteo.fetch_recent_air_quality(lat, lon, past_hours))
+    return c
+
+
 def history_cutoff(now: pd.Timestamp | None = None) -> pd.Timestamp:
     """Latest hour the backfill may store."""
     return (now if now is not None else _now_hour()) - HISTORY_SAFE_LAG

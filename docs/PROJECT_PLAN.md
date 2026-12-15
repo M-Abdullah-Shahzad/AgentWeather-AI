@@ -243,9 +243,9 @@ START → load_state → forecast_agent → alert_agent ─┬─ (new alert or 
 
 | Workflow | Trigger | Job |
 |---|---|---|
-| `ci.yml` | Push / PR to `dev`, `staging`, `main` | Ruff + pytest |
-| `feature-pipeline.yml` | `cron: '5 * * * *'` + manual (`ingest`, `check-hopsworks`, `check-gaps`, `backfill-fill-gaps`) | Ingest → features → labels (M6 adds the agent graph) |
-| `training-pipeline.yml` | `cron: '30 2 * * *'`, `repository_dispatch: drift-detected`, manual | Train, evaluate, register |
+| `ci.yml` | Push / PR to `dev`, `staging`, `main` | Dependency audit, Ruff, coverage-enabled pytest, Docker validation |
+| `feature-pipeline.yml` | Hourly ingest, daily gap repair, manual maintenance | Ingest → features → labels → agents |
+| `training-pipeline.yml` | `cron: '30 2 * * *'`, `repository_dispatch: drift-detected`, manual | Train, evaluate, register, run agents, save reports |
 
 All secrets come from repository secrets. Actions are pinned to commit SHAs and each workflow gets least-privilege `permissions:`.
 
@@ -303,9 +303,13 @@ Scheduled workflows run on the default branch (`main`) only.
 | M6 | `feature/agents` | LangGraph multi-agent assistant with Groq and deterministic fallbacks | Routing, failure, fallback and no-fabrication tests |
 | M7 | `feature/api` | FastAPI read API for forecasts, alerts, reports, drift, agent activity, health and readiness | Endpoint success/failure, filtering and bounds tests |
 | M8 | `feature/dashboard` | Forecast, agent activity, EDA, SHAP, monitoring and grounded AI chat dashboard | `AppTest` per section with fixture data |
-| M9 | `feature/automation` | Scheduled ingestion, retraining, registry updates, security checks | Workflow tests, dry runs |
+| M9 | `feature/automation` | Hourly ingestion, daily backfill, scheduled/drift-triggered retraining, registry updates and dependency security checks | Workflow safety tests, dependency audits, dry runs |
 | M10 | `feature/deployment` | Docker Compose services (API, dashboard, pipeline) | Compose up, health checks |
 | M11 | `docs/release` | End-to-end verification and final documentation | Full-flow checks |
+
+M11 documentation is in `docs/RELEASE_READINESS.md`. It preserves verified results
+and explicitly separates them from live Hopsworks, credentialed API, Docker, CI,
+and public-deployment checks that remain externally blocked.
 
 ---
 
@@ -319,6 +323,7 @@ Scheduled workflows run on the default branch (`main`) only.
 | GitHub cron delays (can lag 10–30 min) | Pipelines are idempotent and keyed on the hour |
 | Hopsworks free-tier limits | Small feature groups, online store disabled where it isn't needed |
 | LSTM training time in Actions | CPU-sized network, early stopping, capped epochs |
+| Hopsworks pins vulnerable `fsspec` | `pip-audit` reports `PYSEC-2026-4217` for the compatible `fsspec<2025.12.0`; its fixed release (`2026.6.0`) conflicts with Hopsworks 5.2.5. Keep the audit blocking and do not deploy the pipeline image until Hopsworks supports a patched release or an approved replacement is selected. |
 
 ---
 

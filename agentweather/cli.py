@@ -14,6 +14,7 @@ include request URLs); source status is reduced to its category.
 """
 
 import argparse
+import json
 import logging
 import sys
 from datetime import date
@@ -170,7 +171,8 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
     from agentweather.training.pipeline import TrainConfig, run_training
 
     logging.getLogger("agentweather.training").setLevel(logging.INFO)
-    features = _store(s).read(WEATHER_FEATURES)
+    store = _store(s)
+    features = store.read(WEATHER_FEATURES)
     if args.days:
         start = pd.Timestamp.now(tz="UTC") - pd.Timedelta(args.days, unit="D")
         features = features[features["ts"] >= start]
@@ -182,30 +184,35 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
     out = save_run(result, features, Path(s.local_data_dir) / "models" / "runs")
     from agentweather.training.explainability import explain_latest_forecast, save_explanation
     from agentweather.training.models.tabular import TabularForecaster
-    from agentweather.training.registry import open_model_registry
+    from agentweather.training.registry import open_model_registry, promotion_metric
+    from agentweather.training.results import store_results
 
-    registry = open_model_registry(s, Path(s.local_data_dir) / "models")
+    # Explanations first, so the registered artifact folder includes them
     for name, tr in result.results.items():
-        meta = __import__("json").loads(
-            (out / name / "metadata.json").read_text(encoding="utf-8")
-        )
-        metric = primary(tr.target)
-        score = tr.validation[tr.selected].overall[metric]
-        if hasattr(registry, "promote"):
-            decision = registry.promote(
-                name, tr.selected, metric, score, out, meta
-            )
-            if hasattr(decision, "to_dict"):
-                decision = decision.to_dict()
-            print(
-                f"registry {name}: "
-                f"{'promoted' if decision.get('promoted') else 'kept'} "
-                f"(score={score:.3f})"
-            )
         if isinstance(tr.model, TabularForecaster):
             explanation = explain_latest_forecast(tr.model, features)
             path = save_explanation(explanation, out / name / "explanation.json")
             print(f"explanation {name}: {path}")
+    registry = open_model_registry(s, Path(s.local_data_dir) / "models")
+    for name, tr in result.results.items():
+        meta = json.loads((out / name / "metadata.json").read_text(encoding="utf-8"))
+        score = tr.validation_relative[tr.selected]
+        decision = registry.promote(
+            name,
+            tr.selected,
+            promotion_metric(primary(tr.target)),
+            score,
+            out,
+            meta,
+            same_folds=tr.validation_relative,
+        )
+        if hasattr(decision, "to_dict"):
+            decision = decision.to_dict()
+        print(
+            f"registry {name}: {'promoted' if decision['promoted'] else 'kept'} "
+            f"(score={score:.3f} of persistence; {decision['reason']})"
+        )
+    store_results(store, out)
     for name, tr in result.results.items():
         metric = primary(tr.target)
         value = tr.test[tr.selected].overall[metric]
