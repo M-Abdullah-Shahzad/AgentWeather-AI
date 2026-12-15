@@ -43,6 +43,10 @@ CALLS = [
         "latency_ms": 10.0,
         "status": "ok",
         "model": "fallback",
+        "prompt_tokens": 900,
+        "completion_tokens": 100,
+        "requests_left": 99,
+        "tokens_left": 7000,
     }
 ]
 FAILURES = [

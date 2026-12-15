@@ -69,6 +69,10 @@ class AgentCallRecord(BaseModel):
     latency_ms: float
     status: str
     model: str
+    prompt_tokens: int
+    completion_tokens: int
+    requests_left: int
+    tokens_left: int
 
 
 class AgentFailureRecord(BaseModel):

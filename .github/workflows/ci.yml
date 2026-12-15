@@ -34,7 +34,7 @@ jobs:
         run: |
           failed=0
           for file in requirements-ci.txt requirements.txt requirements-pipeline.txt \
-            requirements-service.txt requirements-training.txt; do
+            requirements-service.txt requirements-training.txt dashboard/requirements.txt; do
             echo "== $file"
             pip-audit -r "$file" || failed=1
           done

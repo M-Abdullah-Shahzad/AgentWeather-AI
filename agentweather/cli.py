@@ -3,6 +3,7 @@
     python -m agentweather.cli check-config            # loaded settings, secrets as set/unset
     python -m agentweather.cli collect                 # one live collection, summary only
     python -m agentweather.cli check-hopsworks         # read-only Feature Store check
+    python -m agentweather.cli check-groq              # free plan and models (no tokens)
     python -m agentweather.cli ingest                  # hourly run: raw → features → labels
     python -m agentweather.cli backfill --start 2025-12-01 --end 2026-12-01
     python -m agentweather.cli backfill --fill-gaps --days 30
@@ -115,6 +116,16 @@ def cmd_check_hopsworks(s: Settings) -> int:
     return 0
 
 
+def cmd_check_groq(s: Settings) -> int:
+    from agentweather.agents.groq_free import verify_free_plan
+
+    active = verify_free_plan(s)
+    print("plan: free")
+    for model in (s.llm_model, s.llm_fallback_model):
+        print(f"{model}: {'active' if model in active else 'not available'}")
+    return 0 if {s.llm_model, s.llm_fallback_model} <= active else 1
+
+
 def cmd_ingest(s: Settings) -> int:
     from agentweather.pipelines.hourly import run_hourly
 
@@ -221,10 +232,10 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_agents(s: Settings) -> int:
+def cmd_agents(s: Settings, refresh: bool = False) -> int:
     from agentweather.agents.graph import run_weather_graph
 
-    state = run_weather_graph(s, _store(s))
+    state = run_weather_graph(s, _store(s), refresh=refresh)
     print(
         f"agent_run={state['run_id']} forecasts={len(state['forecasts'])} "
         f"alerts={len(state['alerts'])} report={'yes' if state.get('report') else 'no'} "
@@ -245,6 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("check-config")
     sub.add_parser("collect")
     sub.add_parser("check-hopsworks")
+    sub.add_parser("check-groq")
     sub.add_parser("ingest")
     bf = sub.add_parser("backfill")
     bf.add_argument("--start", type=_date)
@@ -253,7 +265,10 @@ def build_parser() -> argparse.ArgumentParser:
     bf.add_argument("--days", type=int, default=30)
     gaps = sub.add_parser("check-gaps")
     gaps.add_argument("--days", type=int, default=30)
-    sub.add_parser("agent-run")
+    agents = sub.add_parser("agent-run")
+    agents.add_argument(
+        "--refresh", action="store_true", help="write alerts and the report again now"
+    )
     tr = sub.add_parser("train")
     tr.add_argument("--fast", action="store_true", help="small grids (smoke runs)")
     tr.add_argument("--targets", help="comma-separated subset, e.g. aqi,temperature_c")
@@ -277,11 +292,12 @@ def main(argv: list[str] | None = None) -> int:
         "check-config": lambda: cmd_check_config(s),
         "collect": lambda: cmd_collect(s),
         "check-hopsworks": lambda: cmd_check_hopsworks(s),
+        "check-groq": lambda: cmd_check_groq(s),
         "ingest": lambda: cmd_ingest(s),
         "backfill": lambda: cmd_backfill(s, args),
         "check-gaps": lambda: cmd_check_gaps(s, args.days),
         "train": lambda: cmd_train(s, args),
-        "agent-run": lambda: cmd_agents(s),
+        "agent-run": lambda: cmd_agents(s, args.refresh),
     }
     try:
         return commands[args.command]()

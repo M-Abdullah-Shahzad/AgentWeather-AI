@@ -56,7 +56,7 @@ def calls_card(calls: list[dict], failures: list[dict]) -> None:
     with ui.card(
         "AI calls",
         "Every language-model attempt. A failed attempt falls back to the backup model, then "
-        "to a standard template.",
+        "to a standard template. Only Groq's free plan is used.",
     ):
         if not calls:
             st.caption("No language-model calls have been recorded yet.")
@@ -77,6 +77,8 @@ def calls_card(calls: list[dict], failures: list[dict]) -> None:
                     "Result": frame["status"].map({"ok": "Succeeded", "error": "Failed"}),
                     "Error": frame["call_id"].map(errors).fillna(""),
                     "Latency": frame["latency_ms"],
+                    "Tokens": frame["prompt_tokens"] + frame["completion_tokens"],
+                    "Calls left today": frame["requests_left"].where(frame["requests_left"] >= 0),
                 }
             ),
             column_config={"Latency": st.column_config.NumberColumn(format="%.0f ms")},
@@ -92,11 +94,11 @@ calls = ui.load(data.load_agent_calls, "The call log")
 failures = ui.load(data.load_agent_failures, "The failure log")
 if all(rows is not None for rows in (active, issued, calls, failures)):
     ok = [row["latency_ms"] for row in calls if row["status"] == "ok"]
-    with st.grid(4, min_column_width=180):
+    with st.grid(5, min_column_width=160):
         st.metric("Active hazards", len({row["rule_id"] for row in active}), border=True)
         st.metric("Alerts issued", len(issued), border=True)
         st.metric(
-            "AI calls that succeeded",
+            "AI success rate",
             f"{100 * len(ok) / len(calls):.0f}%" if calls else "No calls",
             border=True,
             help=f"{len(ok)} of {len(calls)} recorded attempts.",
@@ -106,6 +108,17 @@ if all(rows is not None for rows in (active, issued, calls, failures)):
             f"{pd.Series(ok).median() / 1000:.1f} s" if ok else "No data",
             border=True,
             help="Median time of successful calls.",
+        )
+        day_ago = pd.Timestamp.now(tz="UTC") - pd.Timedelta(1, unit="D")
+        st.metric(
+            "AI tokens, last 24 h",
+            f"""{sum(
+                row["prompt_tokens"] + row["completion_tokens"]
+                for row in calls
+                if pd.Timestamp(row["called_at"]) > day_ago
+            ):,}""",
+            border=True,
+            help="Prompt and reply tokens of the recorded calls.",
         )
     active_card(active)
     history_card(issued)

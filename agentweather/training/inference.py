@@ -25,6 +25,12 @@ def _load_model(path: Path, target: str):
             f"the {target} champion needs the '{exc.name}' package; "
             "install requirements-training.txt"
         ) from exc
+    except Exception as exc:  # unpickling fails in many ways across library versions
+        raise RuntimeError(
+            f"the {target} champion cannot be loaded ({type(exc).__name__}). It was probably "
+            "saved by another scikit-learn version: install the pinned requirements or run "
+            "'train'"
+        ) from exc
 
 
 def load_champion(registry_root: str, target: str):

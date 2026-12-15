@@ -11,10 +11,11 @@ pydantic>=2.9
 pydantic-settings>=2.5
 
 # --- Feature Store & Model Registry ---
-hopsworks[python]>=4.2
+# Same minor version as the Hopsworks Serverless backend (5.2); a newer client warns
+hopsworks[python]>=5.2,<5.3
 
 # --- Modelling ---
-scikit-learn>=1.5
+scikit-learn>=1.9,<1.10  # saved models load only in the minor version that wrote them
 statsmodels>=0.14          # SARIMAX
 torch>=2.5                 # LSTM (CPU wheel is enough)
 joblib>=1.4
@@ -25,12 +26,9 @@ shap>=0.46
 
 # --- Agentic layer ---
 langgraph>=1.0
-langchain-core>=1.0
-langchain-groq>=1.0
 
 # --- Dashboard ---
 streamlit>=1.68  # st.grid and st.echarts_chart
-plotly>=5.24
 
 # --- API ---
 fastapi>=0.115

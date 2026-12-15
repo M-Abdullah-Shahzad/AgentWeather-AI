@@ -7,7 +7,8 @@ For run hour H (feature hour F = H - 1, the newest hour whose observations are i
    does not leave lag features empty. Classify the rest as delayed or missing
    (see quality.py).
 4. Build features with the shared transformation (core.build) and write:
-   * the feature row for F, plus repairs among the 24 h before F: rows written with
+   * the feature row for F, plus repairs among the 24 h before F (after an outage,
+     back to its first recovered hour): rows written with
      an incomplete window that are now complete, and rows that are missing entirely
      (e.g. an interrupted run) once no readable log says they were written;
    * label rows for t in [H - 48 h, H - 24 h] whose label hour was observed.
@@ -204,12 +205,19 @@ def run_hourly(
     # fetch them now. Hours with a log only wait to become readable.
     _, unlogged = classify_absent(absent, logs, hour, pd.Timedelta(0, unit="h"))
     unlogged = {h for h in unlogged if h < hour}
+    repair_from = feature_hour - pd.Timedelta(REPAIR_HOURS, unit="h")
     if unlogged and catch_up is not None:
         recovered = _recover(settings, store, catch_up, hour, unlogged, report, started_at)
         if not recovered.empty:
-            window_raw = core.merge_raw(window_raw, recovered)
+            # Write feature rows for the whole outage, each with its own 7-day window
+            repair_from = min(repair_from, recovered[TS].min())
+            read_start = min(read_start, repair_from - pd.Timedelta(core.WINDOW_HOURS, unit="h"))
+            history = store.read(RAW_OBSERVATIONS, read_start, hour - core.HOUR)
+            logs = store.read(INGESTION_LOG, read_start, hour)
+            all_hours = core.hours(read_start, hour)
+            window_raw = core.merge_raw(history, recovered, raw_now)
             present = set(pd.to_datetime(window_raw[TS], utc=True))
-            absent -= present
+            absent = {h for h in all_hours if h not in present}
     delayed, _missing = classify_absent(absent, logs, hour, grace)
     # This run's rows are in memory, so the run hour can't be delayed. If no source
     # stamped it (providers report their own measurement time), it is just missing.
@@ -221,7 +229,6 @@ def run_hourly(
     features = core.feature_rows(built, quality, "hourly", started_at)
 
     emit = {feature_hour}
-    repair_from = feature_hour - pd.Timedelta(REPAIR_HOURS, unit="h")
     recent = store.read(WEATHER_FEATURES, repair_from, feature_hour - core.HOUR)
     have = set(pd.to_datetime(recent[TS], utc=True)) if not recent.empty else set()
     stale = set(recent[~recent["window_complete"].astype(bool)][TS]) if have else set()

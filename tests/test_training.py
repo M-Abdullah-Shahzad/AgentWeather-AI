@@ -404,6 +404,12 @@ def test_relative_score_weighs_every_season_equally():
     # 10 % better in a high-error season, 50 % worse in a low-error one: worse overall
     assert relative([ev(90.0), ev(15.0)], [ev(100.0), ev(10.0)], "rmse") == pytest.approx(1.2)
 
+    # Rain amount: a dry season with almost no error must not outweigh a wet one
+    wet_and_dry = [ev(1.0), ev(0.03)], [ev(2.0), ev(0.01)]
+    assert relative(*wet_and_dry, "rmse") > 1
+    assert relative(*wet_and_dry, "rmse", pooled=True) == pytest.approx(1.03 / 2.01)
+    assert [t.name for t in TARGETS if t.mostly_zero] == ["precip_mm"]
+
 
 def test_readiness_gate():
     from agentweather.training.evaluate import Evaluation

@@ -88,6 +88,9 @@ def _patch_live(monkeypatch, *, uv=5.0, aqicn_fails=False):
     )
     monkeypatch.setattr(collect.openweather, "fetch_air_pollution", lambda *a: _frame(pm2_5=9.0))
     monkeypatch.setattr(
+        collect.openweather, "fetch_air_pollution_history", lambda *a: _frame(pm2_5=11.0)
+    )
+    monkeypatch.setattr(
         collect.openweather,
         "fetch_uv_onecall",
         lambda *a: None if uv is None else _frame(uv_index=uv),
@@ -114,22 +117,50 @@ def test_collect_live_all_ok(monkeypatch):
     assert c.status == {
         "owm_weather": "ok",
         "owm_air": "ok",
+        "owm_air_history": "ok",
         "owm_uv": "ok",
         "openmeteo_weather": "ok",
         "openmeteo_air": "ok",
         "aqicn": "ok",
     }
-    assert len(c.frames) == 6
+    assert len(c.frames) == 7
     # Priority order: OpenWeather first, Open-Meteo after it, AQICN last
     assert list(c.status) == [
         "owm_weather",
         "owm_air",
+        "owm_air_history",
         "owm_uv",
         "openmeteo_weather",
         "openmeteo_air",
         "aqicn",
     ]
     assert set(c.raw["aqicn"]["source"]) == {"aqicn"}
+
+
+def test_live_and_recovered_hours_use_the_pollution_source_models_are_trained_on(monkeypatch):
+    from agentweather.pipelines import core
+
+    _patch_live(monkeypatch)
+    asked = []
+
+    def history(lat, lon, key, start, end):
+        asked.append((start, end))
+        return _frame(pm2_5=11.0)
+
+    monkeypatch.setattr(collect.openweather, "fetch_air_pollution_history", history)
+    now = pd.Timestamp(TS0)
+    for hours, run in (
+        (collect.LIVE_OVERLAP_HOURS, lambda: collect.collect_live(_settings(), now)),
+        (30, lambda: collect.collect_recent(_settings(), now, 30)),
+    ):
+        c = run()
+        assert asked[-1] == (now - pd.Timedelta(hours, unit="h"), now)
+        raw, _ = core.raw_rows(c, "run", now)
+        fused = core.fuse_raw(raw)
+        assert fused["pm2_5"].tolist() == [11.0]  # not Open-Meteo's 40 or the spot 9
+        assert fused["temperature_c"].tolist() == [18.0]  # the archive's provider
+    keyless = collect.collect_recent(_settings(openweather_api_key=""), now, 30)
+    assert list(keyless.status) == ["openmeteo_weather", "openmeteo_air"]
 
 
 def test_collect_live_uv_falls_back_to_openmeteo(monkeypatch):

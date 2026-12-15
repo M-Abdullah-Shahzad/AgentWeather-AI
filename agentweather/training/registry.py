@@ -23,6 +23,37 @@ log = logging.getLogger(__name__)
 # score, so the deployed parameters never fall far behind the data.
 MAX_CHAMPION_AGE = timedelta(days=30)
 
+# Yearly mean or spread moving by more than this share of the spread: history was revised
+REVISED_HISTORY_SHIFT = 0.05
+
+
+def history_revised(old: dict | None, new: dict | None) -> bool:
+    """Whether the target's history differs from what the champion was trained on (see
+    artifacts.history_levels). Scores on different histories cannot be compared: in Lahore
+    two pollution providers give AQI series of very different difficulty."""
+    if not new:
+        return False
+    shared = set(old or {}) & set(new)
+    if not shared:
+        return True
+    return any(
+        abs(before - after) > REVISED_HISTORY_SHIFT * max(new[year][1], 1e-9)
+        for year in shared
+        for before, after in zip(old[year], new[year], strict=True)
+    )
+
+
+def other_sklearn(old: str | None, new: str | None) -> bool:
+    """Whether two scikit-learn versions differ in their minor version. Saved models cannot
+    be loaded across one, so such a champion must be replaced."""
+    if not old or not new:
+        return False
+    return old.split(".")[:2] != new.split(".")[:2]
+
+
+def _sklearn(metadata: dict[str, Any]) -> str | None:
+    return (metadata.get("libraries") or {}).get("scikit-learn")
+
 
 def promotion_metric(metric: str) -> str:
     """Registry name of `metric` expressed relative to persistence."""
@@ -34,6 +65,8 @@ class Incumbent:
     model: str | None
     score: float | None  # None: registered without a comparable score
     trained_at: datetime | None
+    history_revised: bool = False
+    other_sklearn: bool = False
 
 
 def decide(
@@ -47,6 +80,10 @@ def decide(
     model family: when the incumbent's family is in it, both are judged on equal data."""
     if incumbent is None:
         return True, None, "new target champion"
+    if incumbent.other_sklearn:
+        return True, None, "champion was saved by another scikit-learn version"
+    if incumbent.history_revised:
+        return True, None, "champion was trained on a different version of the history"
     score = incumbent.score
     if incumbent.model != candidate_model:
         rescored = (same_folds or {}).get(incumbent.model or "")
@@ -84,7 +121,7 @@ def open_hopsworks_registry(settings: Settings):
 
 def hopsworks_champion(registry, target: str):
     """The newest version: only promoted models are registered, so it is the champion."""
-    versions = registry.get_models(f"agentweather-{target}") or []
+    versions = registry.get_models(f"agentweather_{target}") or []
     return max(versions, key=lambda model: int(model.version), default=None)
 
 
@@ -170,6 +207,8 @@ class LocalModelRegistry:
                 # registered before scores were relative to persistence
                 else stored.get("validation_relative_to_persistence"),
                 _parse_time(stored.get("trained_at")),
+                history_revised(stored.get("history_levels"), metadata.get("history_levels")),
+                other_sklearn(_sklearn(stored), _sklearn(metadata)),
             )
         promoted, champion_score, reason = decide(
             incumbent, model_name, candidate_score, same_folds
@@ -248,6 +287,8 @@ class HopsworksModelRegistry:
                 about.get("model"),
                 None if score is None else float(score),
                 _parse_time(about.get("trained_at")),
+                history_revised(about.get("history_levels"), metadata.get("history_levels")),
+                other_sklearn(about.get("scikit_learn"), _sklearn(metadata)),
             )
         promoted, incumbent_score, reason = decide(
             incumbent, model_name, candidate_score, same_folds
@@ -261,13 +302,15 @@ class HopsworksModelRegistry:
         # The description carries what later runs need to judge this version. (Tags would
         # need schemas created in the project first.)
         model = mr.python.create_model(
-            name=f"agentweather-{target}",
+            name=f"agentweather_{target}",
             metrics={metric: float(candidate_score)},
             description=json.dumps(
                 {
                     "model": model_name,
                     "run_id": metadata.get("run_id"),
                     "trained_at": metadata.get("trained_at"),
+                    "history_levels": metadata.get("history_levels"),
+                    "scikit_learn": _sklearn(metadata),
                 }
             ),
         )

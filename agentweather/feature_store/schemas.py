@@ -234,7 +234,7 @@ WEATHER_REPORTS = FeatureGroupSpec(
 
 AGENT_CALL_LOG = FeatureGroupSpec(
     name="agent_call_log",
-    version=1,
+    version=2,  # v2 adds token usage and the free-plan limits left
     primary_key=("call_id",),
     event_time="called_at",
     columns=(
@@ -246,8 +246,12 @@ AGENT_CALL_LOG = FeatureGroupSpec(
         ("latency_ms", "float"),
         ("status", "string"),
         ("model", "string"),
+        ("prompt_tokens", "int"),
+        ("completion_tokens", "int"),
+        ("requests_left", "int"),  # today, for this model; -1 = not reported
+        ("tokens_left", "int"),  # this minute, for this model; -1 = not reported
     ),
-    description="Every LLM call with prompt, response, latency, model and status.",
+    description="Every LLM call with prompt, response, latency, tokens, model and status.",
 )
 
 AGENT_FAILURE_LOG = FeatureGroupSpec(
@@ -371,6 +375,7 @@ SCHEMA_FINGERPRINTS: dict[tuple[str, int], str] = {
     ("alerts", 1): "affee56d891a5d5e",
     ("weather_reports", 1): "db7020ed8b99de8e",
     ("agent_call_log", 1): "46039d56446e8337",
+    ("agent_call_log", 2): "7854e4e3ca8b1f24",
     ("agent_failure_log", 1): "c2765eaeec76f549",
     ("drift_log", 1): "06aa7b10d769c500",
     ("model_evaluations", 1): "3c7220854c97de23",

@@ -109,15 +109,24 @@ def _candidates(
 BASELINES = ("persistence", "seasonal_persistence", "climatology")
 
 
-def relative(per_fold: list[Evaluation], reference: list[Evaluation], metric: str) -> float:
+def relative(
+    per_fold: list[Evaluation], reference: list[Evaluation], metric: str, pooled: bool = False
+) -> float:
     """Mean over folds of error / reference error: scale-free, so a high-error season
-    (winter smog for AQI) does not decide alone. Below 1: better than the reference."""
-    ratios = [
-        f.overall[metric] / r.overall[metric]
+    (winter smog for AQI) does not decide alone. Below 1: better than the reference.
+
+    `pooled` divides the folds' total errors instead. Rain amount needs it: in a dry
+    fold the reference error is near zero, so its ratio would outweigh every wet fold."""
+    pairs = [
+        (f.overall[metric], r.overall[metric])
         for f, r in zip(per_fold, reference, strict=True)
         if r.overall[metric] > 0 and not np.isnan(f.overall[metric])
     ]
-    return float(np.mean(ratios)) if ratios else float("nan")
+    if not pairs:
+        return float("nan")
+    if pooled:
+        return float(sum(f for f, _ in pairs) / sum(r for _, r in pairs))
+    return float(np.mean([f / r for f, r in pairs]))
 
 
 def readiness(
@@ -174,7 +183,7 @@ def train_target(
             except ValueError as exc:
                 notes.append(f"{family}: skipped ({exc})")
                 continue
-            rel = relative(per_fold, reference, metric)
+            rel = relative(per_fold, reference, metric, pooled=target.mostly_zero)
             if not np.isnan(rel) and (best is None or rel < best[0]):
                 best = (rel, template, pooled, per_fold)
         if best is None:

@@ -82,6 +82,16 @@ def test_dependency_audit_blocks_and_covers_every_installed_file():
     for name in ("ci", "pipeline", "service", "training"):
         assert f"requirements-{name}.txt" in audit
     assert " requirements.txt" in audit
+    assert "dashboard/requirements.txt" in audit
     assert 'exit "$failed"' in audit
     assert "--ignore-vuln" not in audit
     assert "continue-on-error" not in job
+
+
+def test_training_and_serving_use_the_same_sklearn_minor_version():
+    root = WORKFLOW.parents[2]
+    pins = {
+        re.search(r"^scikit-learn(\S+)", (root / name).read_text(encoding="utf-8"), re.M)[1]
+        for name in ("requirements.txt", "requirements-pipeline.txt", "requirements-ci.txt")
+    }
+    assert len(pins) == 1 and "<" in pins.pop()

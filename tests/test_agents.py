@@ -11,7 +11,13 @@ from agentweather.agents.graph import (
     build_weather_graph,
     latest_shared_state,
 )
-from agentweather.agents.rules import ALERT_RULES, AUDIENCES, forecast_digest, template_report
+from agentweather.agents.rules import (
+    ALERT_RULES,
+    AUDIENCES,
+    describe_value,
+    forecast_digest,
+    template_report,
+)
 from agentweather.config import Settings
 from agentweather.feature_store.schemas import (
     AGENT_CALL_LOG,
@@ -294,7 +300,7 @@ def test_report_prompt_is_compact_and_complete(tmp_path):
     assert len(report) < 4000
     for name in ("Air quality index", "Temperature", "Chance of rain", "Wind direction"):
         assert name in report
-    assert "aqi_unhealthy" in report
+    assert "Unhealthy air (high level): 180 (Unhealthy)" in report
 
 
 def test_digest_and_template_report_state_highs_and_lows():
@@ -305,9 +311,41 @@ def test_digest_and_template_report_state_highs_and_lows():
             row["value"] = -5.0 if row["horizon"] == 3 else float(row["horizon"])
     digest = forecast_digest(rows)
     assert "Temperature: low -5.0 °C at 02:00 UTC on 1 Jan, high 24.0 °C" in digest
+    assert "low -5.0 °C at 07:00 PKT on 1 Jan" in forecast_digest(rows, "Asia/Karachi")
+    local = template_report(rows, [], "Lahore", "Asia/Karachi")
+    assert " PKT on " in local and "UTC" not in local
     report = template_report(rows, [{"metric": "aqi"}], "Lahore")
     assert "from -5.0 °C to 24.0 °C" in report
     assert "Alerts are active for air quality index." in report
+
+
+def test_refresh_announces_ongoing_hazards_and_writes_the_report_again(tmp_path):
+    store = MemoryStore()
+
+    def run(refresh):
+        deps = AgentDependencies(
+            settings=Settings(_env_file=None, local_data_dir=str(tmp_path)),
+            store=store,
+            forecast_provider=_forecast_provider({"aqi": 180.0}),
+            llm_call=lambda model, prompt: "Text",
+            drift_checker=lambda _: [],
+            refresh=refresh,
+        )
+        return build_weather_graph(deps).invoke({"now": "2026-01-01T10:00:00Z"})
+
+    assert len(run(False)["alerts"]) == 3
+    later = run(False)
+    assert later["alerts"] == [] and not later.get("report")
+    again = run(True)
+    assert len(again["alerts"]) == 3 and again["report"] == "Text"
+
+
+def test_air_quality_is_stated_with_its_official_category():
+    assert describe_value("aqi", 150.4) == "150 (Unhealthy for sensitive groups)"
+    assert describe_value("aqi", 224) == "224 (Very unhealthy)"
+    assert describe_value("aqi", 320) == "320 (Hazardous)"
+    assert describe_value("humidity_pct", 92) == "92%"
+    assert describe_value("wind_dir_deg", 322) == "from the north-west (322°)"
 
 
 # --- drift and retraining -----------------------------------------------------------

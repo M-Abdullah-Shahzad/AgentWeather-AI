@@ -359,6 +359,16 @@ def test_hourly_run_records_visibility_in_log():
 # --- gaps (the 5-day backfill/live gap) ------------------------------------------------
 
 
+def add_feature_rows(store, until=None):
+    raw = store.read(RAW_OBSERVATIONS)
+    present = set(raw["ts"])
+    start, end = min(present), until or max(present)
+    built = core.build(raw, start, end)
+    quality = core.window_quality(core.hours(start, end), present, set())
+    rows = core.feature_rows(built, quality, "backfill", end)
+    store.insert(WEATHER_FEATURES, rows[rows["ts"].isin(present)])
+
+
 def test_gap_ranges_and_fill_gaps_range():
     present = set(hours_back(10, H0)) - {H0 - 3 * HOUR, H0 - 4 * HOUR, H0 - 8 * HOUR}
     gaps = gap_ranges(present, H0 - 9 * HOUR, H0)
@@ -368,9 +378,15 @@ def test_gap_ranges_and_fill_gaps_range():
     now = H0 + 10 * DAY
     cutoff = history_cutoff(now)
     seed(store, hours_back(31 * 24, cutoff), skip=hours_back(24, cutoff - 3 * DAY))
+    add_feature_rows(store)
     assert fill_gaps_range(store, 30, now=now) == ((cutoff - 4 * DAY + HOUR).date(), cutoff.date())
     complete = MemoryStore()
     seed(complete, hours_back(31 * 24, cutoff))
+    add_feature_rows(complete, until=cutoff - 2 * DAY)
+    # Raw data without a feature row is a gap too
+    missing_rows = ((cutoff - 2 * DAY + HOUR).date(), cutoff.date())
+    assert fill_gaps_range(complete, 30, now=now) == missing_rows
+    add_feature_rows(complete)
     assert fill_gaps_range(complete, 30, now=now) is None
 
 
@@ -611,8 +627,9 @@ def test_outage_is_recovered_so_the_next_run_can_forecast():
     assert any("recovered 78 of 78 missing hours" in note for note in report.notes)
     assert len(store.read(RAW_OBSERVATIONS)) == before + 79 * 3  # only absent hours and H0
     frame = prepare(store.read(WEATHER_FEATURES))
-    # Every hour of the last day, so "same hour yesterday" is known for all 24 horizons
-    assert list(frame.index[usable(frame)][-25:]) == hours_back(25, H0 - HOUR)
+    # Every hour since the outage began has its row, each with a complete 7-day window
+    assert list(frame.index[usable(frame)][-79:]) == hours_back(79, H0 - HOUR)
+    assert row_at(store, WEATHER_FEATURES, H0 - 60 * HOUR)["window_missing_hours"] == 0
 
     run_hourly(settings(), store, now=H0 + HOUR, collect=live(), catch_up=catch_up)
     assert calls == [78]  # no gap left, no extra request

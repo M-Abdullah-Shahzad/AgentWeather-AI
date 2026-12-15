@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 # Open-Meteo serves model *forecasts* for the most recent days (even future hours)
 # and revises them later. Backfill stops this far behind the current hour.
 HISTORY_SAFE_LAG = timedelta(days=5)
+# Each live run re-fetches this many earlier hours, so one missed run leaves no gap
+LIVE_OVERLAP_HOURS = 2
 
 
 def _now_hour() -> pd.Timestamp:
@@ -69,6 +71,22 @@ def _require_location(s: Settings) -> tuple[float, float]:
     return s.city_lat, s.city_lon
 
 
+def _add_recent_pollution(c: Collection, s: Settings, past_hours: int) -> None:
+    """OpenWeather's hourly pollution for the last `past_hours` hours: the source the
+    training history uses. Open-Meteo's AQI differs from it by about 60 points in Lahore,
+    so hours filled only from Open-Meteo would look like a jump in air quality."""
+    lat, lon = _require_location(s)
+    key = s.openweather_api_key.get_secret_value()
+    if not key:
+        return
+    end = (c.max_ts if c.max_ts is not None else _now_hour()).to_pydatetime()
+    start = end - timedelta(hours=past_hours)
+    c.add(
+        "owm_air_history",
+        lambda: openweather.fetch_air_pollution_history(lat, lon, key, start, end),
+    )
+
+
 def collect_live(s: Settings, now: pd.Timestamp | None = None) -> Collection:
     """Current hour from OpenWeather (weather, pollutants, UV) and AQICN, with
     Open-Meteo (no key) as the lower-priority source for every variable: it fills
@@ -81,6 +99,7 @@ def collect_live(s: Settings, now: pd.Timestamp | None = None) -> Collection:
     if owm_key:
         c.add("owm_weather", lambda: openweather.fetch_current_weather(lat, lon, owm_key))
         c.add("owm_air", lambda: openweather.fetch_air_pollution(lat, lon, owm_key))
+        _add_recent_pollution(c, s, LIVE_OVERLAP_HOURS)
         c.add("owm_uv", lambda: openweather.fetch_uv_onecall(lat, lon, owm_key))
     else:
         c.status["openweather"] = "skipped: no OPENWEATHER_API_KEY"
@@ -96,13 +115,15 @@ def collect_live(s: Settings, now: pd.Timestamp | None = None) -> Collection:
 
 
 def collect_recent(s: Settings, now: pd.Timestamp, past_hours: int) -> Collection:
-    """The last `past_hours` hours from Open-Meteo, to recover hours no run collected.
+    """The last `past_hours` hours from the sources the backfill uses, to recover hours
+    no run collected.
 
     Covers the days between the backfill cutoff and now, which would otherwise leave
     the 24 h lag features empty (and forecasting impossible) after any outage."""
     lat, lon = _require_location(s)
     c = Collection(max_ts=now)
     c.add("openmeteo_weather", lambda: openmeteo.fetch_recent_weather(lat, lon, past_hours))
+    _add_recent_pollution(c, s, past_hours)
     c.add("openmeteo_air", lambda: openmeteo.fetch_recent_air_quality(lat, lon, past_hours))
     return c
 

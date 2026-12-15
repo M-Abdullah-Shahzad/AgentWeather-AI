@@ -73,6 +73,16 @@ AUDIENCE_NAMES = {
     "sensitive_groups": "sensitive groups",
     "outdoor_workers": "outdoor workers",
 }
+AQI_CATEGORIES = (  # US EPA names, by upper limit
+    (50, "Good"),
+    (100, "Moderate"),
+    (150, "Unhealthy for sensitive groups"),
+    (200, "Unhealthy"),
+    (300, "Very unhealthy"),
+)
+COMPASS = (
+    "north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west",
+)
 DIGEST_STEP_HOURS = 3
 DRY_BELOW = 0.1  # rain probability (0-1) and mm/h
 
@@ -87,23 +97,46 @@ def format_value(metric: str, value: float) -> str:
     return f"{value:.1f} {METRIC_UNITS.get(metric, '')}".strip()
 
 
-def format_time(value) -> str:
+def aqi_category(value: float) -> str:
+    return next((name for limit, name in AQI_CATEGORIES if round(value) <= limit), "Hazardous")
+
+
+def describe_value(metric: str, value: float) -> str:
+    """Value as alerts and reports state it: the AQI carries its official category and the
+    wind direction its compass name, so a language model never has to work them out."""
+    text = format_value(metric, value)
+    if metric == "aqi":
+        return f"{text} ({aqi_category(value)})"
+    if metric == "wind_dir_deg":
+        return f"from the {COMPASS[round(value / 45) % 8]} ({text})"
+    return text
+
+
+def _local(value, timezone: str) -> pd.Timestamp:
     stamp = pd.Timestamp(value)
-    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
-    return f"{stamp:%H:%M} UTC on {stamp.day} {stamp:%b}"
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp
+    return stamp.tz_convert(timezone)
 
 
-def template_alert(metric: str, value: float, target_time, audience: str, rule_id: str) -> str:
+def format_time(value, timezone: str = "UTC") -> str:
+    """Time in the city's zone, such as "15:00 PKT on 16 Dec"."""
+    stamp = _local(value, timezone)
+    return f"{stamp:%H:%M %Z} on {stamp.day} {stamp:%b}"
+
+
+def template_alert(
+    metric: str, value: float, target_time, audience: str, rule_id: str, timezone: str = "UTC"
+) -> str:
     if audience not in AUDIENCES:
         raise ValueError(f"unsupported alert audience: {audience}")
     return (
         f"{RULE_NAMES[rule_id]} alert for {AUDIENCE_NAMES[audience]}: "
-        f"{METRIC_NAMES[metric].lower()} is forecast at {format_value(metric, value)} "
-        f"from {format_time(target_time)}."
+        f"{METRIC_NAMES[metric].lower()} is forecast at {describe_value(metric, value)} "
+        f"from {format_time(target_time, timezone)}."
     )
 
 
-def forecast_digest(forecasts: list[dict]) -> str:
+def forecast_digest(forecasts: list[dict], timezone: str = "UTC") -> str:
     """Low, high and 3-hourly values per metric: everything a summary needs, in about
     2,000 characters instead of 50,000 for the raw rows (LLM free tiers limit tokens)."""
     lines = []
@@ -115,7 +148,8 @@ def forecast_digest(forecasts: list[dict]) -> str:
         if not rows:
             continue
         series = "; ".join(
-            f"{pd.Timestamp(r['target_ts']):%d %b %H:%M} {format_value(metric, float(r['value']))}"
+            f"{_local(r['target_ts'], timezone):%d %b %H:%M} "
+            f"{describe_value(metric, float(r['value']))}"
             for r in rows[::DIGEST_STEP_HOURS]
         )
         if metric == "wind_dir_deg":  # a minimum or maximum angle means nothing
@@ -125,13 +159,16 @@ def forecast_digest(forecasts: list[dict]) -> str:
         high = max(rows, key=lambda r: float(r["value"]))
         lines.append(
             f"{METRIC_NAMES[metric]}: low {format_value(metric, float(low['value']))} at "
-            f"{format_time(low['target_ts'])}, high {format_value(metric, float(high['value']))} "
-            f"at {format_time(high['target_ts'])}. Values: {series}"
+            f"{format_time(low['target_ts'], timezone)}, "
+            f"high {describe_value(metric, float(high['value']))} at "
+            f"{format_time(high['target_ts'], timezone)}. Values: {series}"
         )
     return "\n".join(lines)
 
 
-def template_report(forecasts: list[dict], alerts: list[dict], city: str) -> str:
+def template_report(
+    forecasts: list[dict], alerts: list[dict], city: str, timezone: str = "UTC"
+) -> str:
     """Readable report without an LLM. `alerts`: one entry per active hazard."""
     if not forecasts:
         return f"No verified forecast values are available for {city}."
@@ -149,7 +186,7 @@ def template_report(forecasts: list[dict], alerts: list[dict], city: str) -> str
         sentences.append(
             f"Temperatures range from {format_value('temperature_c', float(low['value']))} "
             f"to {format_value('temperature_c', float(high['value']))}, "
-            f"peaking at {format_time(high['target_ts'])}."
+            f"peaking at {format_time(high['target_ts'], timezone)}."
         )
     rain = [m for m in ("rain_probability", "precip_mm") if m in span]
     dry = bool(rain) and all(float(span[m][1]["value"]) < DRY_BELOW for m in rain)
@@ -160,8 +197,8 @@ def template_report(forecasts: list[dict], alerts: list[dict], city: str) -> str
         if metric in span and not (dry and metric in rain):
             high = span[metric][1]
             sentences.append(
-                f"{METRIC_NAMES[metric]} peaks at {format_value(metric, float(high['value']))} "
-                f"at {format_time(high['target_ts'])}."
+                f"{METRIC_NAMES[metric]} peaks at {describe_value(metric, float(high['value']))} "
+                f"at {format_time(high['target_ts'], timezone)}."
             )
     hazards = sorted({METRIC_NAMES[a["metric"]].lower() for a in alerts})
     sentences.append(

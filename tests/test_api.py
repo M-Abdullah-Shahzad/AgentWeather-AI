@@ -188,6 +188,10 @@ def test_agent_activity_endpoints_expose_safe_fields_and_filters(api):
                     "latency_ms": 10.0,
                     "status": "ok",
                     "model": "fallback",
+                    "prompt_tokens": 900,
+                    "completion_tokens": 100,
+                    "requests_left": 99,
+                    "tokens_left": 7000,
                 },
                 {
                     "call_id": "call-2",
@@ -198,6 +202,10 @@ def test_agent_activity_endpoints_expose_safe_fields_and_filters(api):
                     "latency_ms": 20.0,
                     "status": "error",
                     "model": "primary",
+                    "prompt_tokens": 900,
+                    "completion_tokens": 100,
+                    "requests_left": 99,
+                    "tokens_left": 7000,
                 },
             ]
         ),
@@ -223,6 +231,7 @@ def test_agent_activity_endpoints_expose_safe_fields_and_filters(api):
 
     assert len(calls) == 1
     assert calls[0]["call_id"] == "call-2"
+    assert calls[0]["prompt_tokens"] == 900 and calls[0]["requests_left"] == 99
     assert "prompt" not in calls[0] and "response" not in calls[0]
     assert failures[0]["fallback_used"] is True
     assert "message" not in failures[0]

@@ -3,6 +3,7 @@
 import pandas as pd
 import streamlit as st
 
+from agentweather.agents.rules import DRY_BELOW
 from agentweather.config import get_settings
 from dashboard import data, ui
 
@@ -52,7 +53,10 @@ def detail(metric: str, values: dict[str, list[float]]) -> tuple[str, str]:
     if metric == "uv_index":
         return ui.band(ui.UV_BANDS, values[metric][0])
     if metric == "rain_probability":
-        return f"{sum(values.get('precip_mm', [])):.1f} mm in 24 h", "gray"
+        rain = values.get("precip_mm", [])
+        if high < DRY_BELOW and max(rain, default=0) < DRY_BELOW:
+            return "No significant rain", "gray"  # same rule as the written report
+        return f"up to {ui.format_value(metric, high)}, {sum(rain):.1f} mm", "gray"
     if metric == "wind_speed_ms" and "wind_dir_deg" in values:
         origin = ui.compass(values["wind_dir_deg"][0])
         return f"from {origin}, up to {ui.format_value(metric, high)}", "gray"
@@ -67,6 +71,7 @@ def conditions(forecasts: pd.DataFrame) -> None:
     with st.grid(3, min_column_width=230):
         for metric in (m for m in ui.ICONS if m in values):
             text, color = detail(metric, values)
+            digits = 1 if metric == "rain_probability" else 2  # hides rain noise under 5%
             st.metric(
                 ui.METRIC_NAMES[metric],
                 ui.format_value(metric, values[metric][0]),
@@ -74,7 +79,7 @@ def conditions(forecasts: pd.DataFrame) -> None:
                 delta_color=color,
                 delta_arrow="off",
                 icon=ui.ICONS[metric],
-                chart_data=[round(v, 2) for v in values[metric]],  # hides rain noise under 1%
+                chart_data=[round(v, digits) for v in values[metric]],
                 chart_type="area",
                 border=True,
                 height="stretch",

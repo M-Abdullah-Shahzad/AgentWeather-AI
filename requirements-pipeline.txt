@@ -9,12 +9,12 @@ tenacity>=9.0
 python-dotenv>=1.0
 pydantic>=2.9
 pydantic-settings>=2.5
-hopsworks[python]>=4.2
+# Same minor version as the Hopsworks Serverless backend (5.2); a newer client warns
+hopsworks[python]>=5.2,<5.3
 # Training (python -m agentweather.cli train). torch is optional: without it the LSTM
 # family is skipped and the report says so.
-scikit-learn>=1.5
+scikit-learn>=1.9,<1.10  # saved models load only in the minor version that wrote them
 statsmodels>=0.14
 joblib>=1.4
 shap>=0.46
 langgraph>=1.0
-langchain-groq>=1.0

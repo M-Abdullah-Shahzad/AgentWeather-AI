@@ -8,7 +8,7 @@ from dashboard import data, ui
 
 def summary(latest: pd.DataFrame, chosen: pd.DataFrame) -> None:
     with st.grid(3, min_column_width=200):
-        trained = ui.local(latest["trained_at"].iloc[0])
+        trained = ui.local(latest["trained_at"].max())
         st.metric("Last training", f"{trained:%d %b %Y}", border=True)
         st.metric(
             "Ready for production",
@@ -107,7 +107,8 @@ elif rows:
         results[column] = results[column].astype(bool)
     results["trained_at"] = pd.to_datetime(results["trained_at"], utc=True)
     results["improvement"] = 100 * results["test_skill"]
-    latest = results[results["run_id"] == results["run_id"].max()]
+    # Each target's own newest run: a run can retrain only some of them
+    latest = results[results["run_id"] == results.groupby("target")["run_id"].transform("max")]
     chosen = latest[latest["selected"]]
     summary(latest, chosen)
     selected_card(chosen)

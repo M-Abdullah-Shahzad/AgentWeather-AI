@@ -139,13 +139,15 @@ def run_backfill(
 def fill_gaps_range(
     store: FeatureStore, days: int, now: pd.Timestamp | None = None
 ) -> tuple[date, date] | None:
-    """Date range from the earliest raw gap in the last `days` days to the cutoff,
-    or None. The backfill/live gap becomes fillable once it is older than the cutoff."""
+    """Date range from the earliest hour without raw data or without a feature row in
+    the last `days` days to the cutoff, or None."""
     now = (now if now is not None else pd.Timestamp.now(tz="UTC")).floor("h")
     cutoff = history_cutoff(now)
     start = cutoff - pd.Timedelta(days, unit="D")
     raw = store.read(RAW_OBSERVATIONS, start, cutoff)
     present = set(pd.to_datetime(raw[TS], utc=True)) if not raw.empty else set()
+    rows = store.read(WEATHER_FEATURES, start, cutoff)
+    present &= set(pd.to_datetime(rows[TS], utc=True)) if not rows.empty else set()
     gaps = gap_ranges(present, start, cutoff)
     if not gaps:
         return None

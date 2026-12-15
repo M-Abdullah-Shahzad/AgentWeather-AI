@@ -51,7 +51,7 @@ services:
       - --port
       - "8000"
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
       - data:/app/data
     restart: unless-stopped
@@ -89,7 +89,7 @@ services:
       - --server.address=0.0.0.0
       - --server.port=8501
     ports:
-      - "127.0.0.1:8501:8501"
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
     volumes:
       - data:/app/data
     restart: unless-stopped

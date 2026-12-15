@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from agentweather.training.registry import (
     Incumbent,
     LocalModelRegistry,
     decide,
+    history_revised,
 )
 
 
@@ -79,6 +81,8 @@ def test_hopsworks_registry_only_creates_a_better_model(tmp_path, monkeypatch):
         calls = 0
 
         def create_model(self, **kwargs):
+            # Hopsworks refuses any other character in a model name
+            assert re.fullmatch(r"[a-zA-Z0-9_]+", kwargs["name"])
             self.calls += 1
             return model
 
@@ -89,7 +93,7 @@ def test_hopsworks_registry_only_creates_a_better_model(tmp_path, monkeypatch):
             self.incumbent_score = incumbent_score
 
         def get_models(self, name):
-            assert name == "agentweather-aqi"
+            assert name == "agentweather_aqi"
             versions = [(1, 0.1), (2, self.incumbent_score)]  # version 2 is the champion
             return [
                 SimpleNamespace(
@@ -154,7 +158,7 @@ def test_hopsworks_champion_loader_downloads_model_artifact(tmp_path, monkeypatc
     )
 
     class Registered:
-        name = "agentweather-temperature_c"
+        name = "agentweather_temperature_c"
         version = 2
         training_metrics = {"rmse": 1.2}
 
@@ -163,7 +167,7 @@ def test_hopsworks_champion_loader_downloads_model_artifact(tmp_path, monkeypatc
 
     class ModelRegistry:
         def get_models(self, name):
-            assert name == "agentweather-temperature_c"
+            assert name == "agentweather_temperature_c"
             older = SimpleNamespace(version=1, training_metrics={"rmse": 0.1})
             return [older, Registered()]
 
@@ -229,3 +233,57 @@ def test_model_needing_a_missing_package_says_what_to_install(monkeypatch, tmp_p
     monkeypatch.setattr(inference.joblib, "load", load)
     with pytest.raises(RuntimeError, match="requirements-training.txt"):
         inference._load_model(tmp_path / "model.joblib", "aqi")
+
+
+def test_champion_trained_on_revised_history_is_not_comparable(tmp_path):
+    import pandas as pd
+
+    from agentweather.training.artifacts import history_levels
+
+    ts = pd.date_range("2024-01-01", "2026-03-01", freq="h", tz="UTC")
+    features = pd.DataFrame({"ts": ts, "aqi": 150.0 + 60 * (ts.hour % 2)})
+    levels = history_levels(features, "aqi")
+    assert list(levels) == ["2024", "2025"]  # the unfinished year still changes
+
+    longer = history_levels(features.iloc[:-24], "aqi")
+    other_provider = history_levels(features.assign(aqi=features["aqi"] * 1.3), "aqi")
+    assert not history_revised(levels, longer)
+    assert history_revised(levels, other_provider)
+    assert history_revised(None, levels)
+    assert not history_revised(None, None)
+
+    run = tmp_path / "run"
+    (run / "aqi").mkdir(parents=True)
+    (run / "aqi" / "model.joblib").write_bytes(b"model")
+    registry = LocalModelRegistry(tmp_path / "models")
+    for run_id, score, history, promoted in (
+        ("first", 0.70, levels, True),
+        ("same_history", 0.85, longer, False),
+        ("revised_history", 0.85, other_provider, True),
+        ("after", 0.86, other_provider, False),
+    ):
+        meta = {"run_id": run_id, "history_levels": history}
+        decision = registry.promote("aqi", "ridge", "rmse_vs_persistence", score, run, meta)
+        assert decision.promoted is promoted, run_id
+
+
+def test_champion_from_another_sklearn_version_is_replaced(tmp_path):
+    run = tmp_path / "run"
+    (run / "aqi").mkdir(parents=True)
+    (run / "aqi" / "model.joblib").write_bytes(b"model")
+    registry = LocalModelRegistry(tmp_path / "models")
+    for run_id, score, version, promoted in (
+        ("first", 0.70, "1.9.0", True),
+        ("patch_release", 0.85, "1.9.1", False),
+        ("minor_release", 0.85, "1.10.0", True),
+    ):
+        meta = {"run_id": run_id, "libraries": {"scikit-learn": version}}
+        decision = registry.promote("aqi", "ridge", "rmse_vs_persistence", score, run, meta)
+        assert decision.promoted is promoted, run_id
+
+
+def test_unreadable_champion_explains_what_to_do(tmp_path):
+    path = tmp_path / "model.joblib"
+    path.write_bytes(b"not a model")
+    with pytest.raises(RuntimeError, match="another scikit-learn version"):
+        inference._load_model(path, "aqi")

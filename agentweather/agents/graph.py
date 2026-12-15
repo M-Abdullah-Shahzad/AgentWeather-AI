@@ -18,15 +18,15 @@ import pandas as pd
 import requests
 from langgraph.graph import END, START, StateGraph
 
-from agentweather.agents.llm import LlmResult, call_with_fallback
+from agentweather.agents.groq_free import LlmReply
+from agentweather.agents.llm import LlmResult, call_with_fallback, same_numbers
 from agentweather.agents.rules import (
     ALERT_RULES,
-    AUDIENCE_NAMES,
     AUDIENCES,
-    METRIC_NAMES,
+    RULE_NAMES,
+    describe_value,
     forecast_digest,
     format_time,
-    format_value,
     template_alert,
     template_report,
 )
@@ -89,9 +89,10 @@ class AgentDependencies:
     settings: Settings
     store: FeatureStore
     forecast_provider: Callable[[pd.Timestamp, str], list[dict]] | None = None
-    llm_call: Callable[[str, str], str] | None = None
+    llm_call: Callable[[str, str], str | LlmReply] | None = None
     drift_checker: Callable[[pd.Timestamp], list[DriftResult]] | None = None
     dispatch: Callable[[], None] | None = None
+    refresh: bool = False  # announce ongoing hazards and write the report again now
     clock: Callable[[], pd.Timestamp] = lambda: pd.Timestamp.now(tz="UTC")
     # Champions loaded this run, so Hopsworks models are downloaded once per run
     champions: dict[str, tuple[Any, dict]] = field(default_factory=dict)
@@ -364,7 +365,7 @@ def _retraining_actions(
 
 
 def build_weather_graph(deps: AgentDependencies):
-    def ask(state: WeatherState, agent: str, prompt: str, fallback: str) -> LlmResult:
+    def ask(state: WeatherState, agent: str, prompt: str, fallback: str, check=None) -> LlmResult:
         return call_with_fallback(
             deps.settings,
             state["run_id"],
@@ -373,6 +374,7 @@ def build_weather_graph(deps: AgentDependencies):
             fallback,
             _utc_hour(state["now"]),
             deps.llm_call,
+            check,
         )
 
     def load_state(state: WeatherState) -> dict:
@@ -380,7 +382,7 @@ def build_weather_graph(deps: AgentDependencies):
         return {
             "now": now.isoformat(),
             "run_id": state.get("run_id") or _run_id(now),
-            "previous_state": latest_shared_state(deps.store, now),
+            "previous_state": {} if deps.refresh else latest_shared_state(deps.store, now),
             "call_logs": [],
             "failure_logs": [],
             "monitoring_notes": [],
@@ -457,19 +459,22 @@ def build_weather_graph(deps: AgentDependencies):
                 continue  # already announced and still ongoing
             hazard["alerted_at"], hazard["alert_ids"] = now.isoformat(), []
             for audience in AUDIENCES:
-                prompt = (
-                    "Write one concise weather alert for the specified audience. "
-                    "Use only the supplied metric, value, time, and rule. Do not invent "
-                    "conditions, impacts, locations, or advice. Plain text, no heading.\n"
-                    f"Audience: {AUDIENCE_NAMES[audience]}\n"
-                    f"Metric: {METRIC_NAMES[context['metric']]}; "
-                    f"value: {format_value(context['metric'], context['value'])}; "
-                    f"from: {format_time(context['target_ts'])}; rule: {rule_id}."
-                )
                 fallback = template_alert(
-                    context["metric"], context["value"], context["target_ts"], audience, rule_id
+                    context["metric"],
+                    context["value"],
+                    context["target_ts"],
+                    audience,
+                    rule_id,
+                    deps.settings.timezone,
                 )
-                result = ask(state, "alert", prompt, fallback)
+                prompt = (
+                    "Rewrite this verified weather alert as one clear, natural sentence. Keep "
+                    "every value, category and time exactly as written and mention the "
+                    "audience. It is a forecast. Do not add conditions, impacts, causes, "
+                    "locations, or advice. Reply with the sentence only, without Markdown.\n"
+                    f"Alert: {fallback}"
+                )
+                result = ask(state, "alert", prompt, fallback, same_numbers)
                 calls.extend(result.calls)
                 failures.extend(result.failures)
                 alert_id = _stable_alert_id(
@@ -503,20 +508,28 @@ def build_weather_graph(deps: AgentDependencies):
         city = deps.settings.city_name or "the configured city"
         hazards = list(state["active_alerts"].values())
         hazard_lines = [
-            f"{h['rule_id']} ({h['level']}): {format_value(h['metric'], h['value'])} "
-            f"from {format_time(h['target_ts'])}"
+            f"{RULE_NAMES[h['rule_id']]} ({h['level']} level): "
+            f"{describe_value(h['metric'], h['value'])} "
+            f"from {format_time(h['target_ts'], deps.settings.timezone)}"
             for h in hazards
         ]
         prompt = (
-            "Write a concise news-style weather report (two or three short paragraphs, plain "
-            "text) using only the verified forecast and active alerts below. Do not add "
-            "unsupported values or claims.\n"
+            "Write a concise news-style weather report: two or three short paragraphs of plain "
+            "text, with no title and no Markdown. Everything below is a forecast for the "
+            "coming hours: write in the future tense and never mention measurements or past "
+            "conditions. State the highs and lows of temperature, air quality and humidity "
+            "with their times, then rain, wind and UV. Use only the verified forecast and "
+            "active alerts below and keep their values and category names exactly. Do not add "
+            "other values, causes, warnings or advice.\n"
             f"City: {city}\nForecast for the next 24 hours:\n"
-            f"{forecast_digest(state['forecasts'])}\n"
+            f"{forecast_digest(state['forecasts'], deps.settings.timezone)}\n"
             f"Active alerts: {'; '.join(hazard_lines) or 'none'}"
         )
         result = ask(
-            state, "weather_report", prompt, template_report(state["forecasts"], hazards, city)
+            state,
+            "weather_report",
+            prompt,
+            template_report(state["forecasts"], hazards, city, deps.settings.timezone),
         )
         return {
             "report": result.text,
