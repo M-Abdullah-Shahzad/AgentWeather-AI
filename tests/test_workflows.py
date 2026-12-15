@@ -73,3 +73,15 @@ def test_scheduled_pipelines_install_torch_for_the_lstm_family():
     for workflow in (WORKFLOW, TRAINING_WORKFLOW):
         assert "pip install -r requirements-training.txt" in workflow.read_text(encoding="utf-8")
     assert re.search(r"^torch", (root / "requirements-training.txt").read_text(), re.M)
+
+
+def test_dependency_audit_blocks_and_covers_every_installed_file():
+    text = (WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8")
+    job = text.split("\n  docker:\n", 1)[0]
+    audit = next(step for step in _steps(job) if "name: Audit dependencies" in step)
+    for name in ("ci", "pipeline", "service", "training"):
+        assert f"requirements-{name}.txt" in audit
+    assert " requirements.txt" in audit
+    assert 'exit "$failed"' in audit
+    assert "--ignore-vuln" not in audit
+    assert "continue-on-error" not in job

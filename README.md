@@ -220,7 +220,7 @@ the managed Feature Store and GitHub Actions remains the scheduler. With the
 default `FEATURE_STORE_BACKEND=local`, all three services share a named Parquet
 volume; set it to `hopsworks` in `.env` to use the remote Feature Store instead.
 
-**Security gate:** the current Hopsworks 5.2.5 dependency constraint resolves
+**Security gate:** the newest Hopsworks release (5.3.0) still has a dependency constraint that resolves
 `fsspec` below 2025.12, while `pip-audit` reports `PYSEC-2026-4217` for that
 compatible release. The fixed `fsspec` release is outside Hopsworks' declared
 range. CI intentionally fails the application dependency audit until the

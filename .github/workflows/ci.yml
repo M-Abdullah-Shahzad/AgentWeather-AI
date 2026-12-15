@@ -30,13 +30,21 @@ jobs:
       - name: Install CI deps
         run: python -m pip install -r requirements-ci.txt
       - name: Audit dependencies
+        # Audits every file before failing, so one finding does not hide another
         run: |
-          pip-audit -r requirements-ci.txt
-          pip-audit -r requirements.txt
-          pip-audit -r requirements-pipeline.txt
+          failed=0
+          for file in requirements-ci.txt requirements.txt requirements-pipeline.txt \
+            requirements-service.txt requirements-training.txt; do
+            echo "== $file"
+            pip-audit -r "$file" || failed=1
+          done
+          exit "$failed"
+      # Lint and tests still report when the audit fails; the job fails either way
       - name: Lint
+        if: ${{ !cancelled() }}
         run: ruff check .
       - name: Test
+        if: ${{ !cancelled() }}
         run: pytest --cov=agentweather --cov=dashboard --cov-report=term-missing
 
   docker:
