@@ -80,6 +80,32 @@ def test_each_alert_rule_has_a_clear_threshold(rule):
         assert not rule.matches(rule.threshold + 1e-6)
 
 
+@pytest.mark.parametrize("rule", ALERT_RULES, ids=lambda rule: rule.rule_id)
+def test_each_rule_warns_from_its_trigger_through_the_agents(rule, tmp_path):
+    # The cold and strong-wind hazards have never happened in Lahore (coldest night since
+    # 1940: -1.1 °C; strongest hourly wind: 12.4 m/s), so this is their only test
+    trigger = rule.threshold if rule.trigger is None else rule.trigger
+    step = 0.01 if rule.operator in (">", ">=") else -0.01
+    beyond = trigger if rule.operator == ">=" else trigger + step
+    short = trigger - step if rule.operator != ">=" else trigger - 0.01
+
+    def run(value):
+        deps = AgentDependencies(
+            settings=Settings(_env_file=None, city_name="Lahore", local_data_dir=str(tmp_path)),
+            store=MemoryStore(),
+            forecast_provider=_forecast_provider({rule.metric: value}),
+            llm_call=None,
+            drift_checker=lambda _: [],
+        )
+        now = pd.Timestamp("2026-01-01 03:00", tz="UTC")
+        return build_weather_graph(deps).invoke({"now": now.isoformat()})["alerts"]
+
+    warned = run(beyond)
+    assert {row["rule_id"] for row in warned} == {rule.rule_id}
+    assert {row["audience"] for row in warned} == set(AUDIENCES)
+    assert run(short) == []
+
+
 def test_alerts_use_all_audiences_and_llm_failures_fall_back(tmp_path):
     def failing_llm(model, prompt):
         raise TimeoutError("provider URL contains a secret that must not be logged")
