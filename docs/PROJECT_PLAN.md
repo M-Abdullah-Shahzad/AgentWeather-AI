@@ -24,13 +24,13 @@ Wind direction is modelled as `sin`/`cos` components and converted back to degre
 | Use | Source | Notes |
 |---|---|---|
 | Live weather | OpenWeather Current Weather API | Hourly via GitHub Actions |
-| Live UV | OpenWeather One Call 3.0 (fallback: Open-Meteo) | One Call needs a free-tier subscription |
-| Live pollutants | OpenWeather Air Pollution API | PM2.5, PM10, O₃, NO₂, SO₂, CO |
-| Live AQI | AQICN feed API | Station-level US AQI |
+| Live UV | Open-Meteo | OpenWeather's One Call 3.0 is a subscription that needs a payment card; it is used only when `OPENWEATHER_ONE_CALL=true` |
+| Live pollutants | OpenWeather Air Pollution History, then its spot reading, then Open-Meteo | The history endpoint comes first because the models are trained on it |
+| Station AQI | AQICN feed API | Independent check of the calculated AQI, shown on the Drift page |
 | Historical weather (backfill) | Open-Meteo Archive API | OpenWeather's history API is paid; Open-Meteo is free and has the same variables |
 | Historical pollutants (backfill) | OpenWeather Air Pollution History | Available from Nov 2020 |
 
-**Fusion rule:** every source is floored to the hour (UTC). When two sources provide the same column, the higher-priority source wins and the others only fill its gaps (live: OpenWeather → Open-Meteo; backfill: OpenWeather pollution history → Open-Meteo air quality). `aqi_calc` is the US EPA AQI (2024 breakpoints) computed from the fused pollutant concentrations. The target `aqi` always equals `aqi_calc`, so training and live data share one definition. AQICN has no history, so its station value is kept as a separate feature (`aqi_aqicn`) instead of the target.
+**Fusion rule:** every source is floored to the hour (UTC). When two sources provide the same column, the higher-priority source wins and the others only fill its gaps (weather: Open-Meteo first, because the archive models learn from is Open-Meteo's; pollution: OpenWeather history first; the same order live and in backfill). `aqi_calc` is the US EPA AQI (2024 breakpoints) computed from the fused pollutant concentrations. The target `aqi` always equals `aqi_calc`, so training and live data share one definition. AQICN has no history, so its station value is kept as a separate feature (`aqi_aqicn`) instead of the target.
 
 **Imputation** (every rule uses only past values, so training data is filled exactly as live data is at forecast time):
 1. Gaps ≤ 3 h: carry the last observed value forward.
@@ -68,18 +68,18 @@ Code: `agentweather/feature_store/` (specs, validation, backends) and `agentweat
 | `weather_features` v1 | `ts` | Once per hour | Fused + imputed values, time features, lags (1, 3, 6, 24 h), rolling mean/std (3, 6, 24 h), rate of change, `imputed_flags`, window quality (`window_*`) |
 | `weather_targets` v1 | `ts` (feature hour) | 24 h later | `target_*` = observations at `ts + 24 h`, `target_imputed_flags` |
 | `ingestion_log` v1 | `run_id` / `run_hour` | Every run | Source status (categories only), rows written, window quality, write-to-read visibility latency |
-| `forecasts` v1 (**Forecast Ledger**) | `run_id`, `metric`, `target_ts` | M5 | Every forecast: run time, metric, horizon, value, model name/version, plus the shared graph state |
+| `forecasts` v2 (**Forecast Ledger**) | `run_id`, `metric`, `target_ts` | M5 | Every forecast: run time, metric, horizon, value, confidence, typical error, model name/version, plus the shared graph state |
 | `alerts` v1 | `alert_id` | M5 | Metric, level, audience (public / sensitive / outdoor workers), message, rule id |
 | `weather_reports` v1 | `report_id` | M5 | News-style report text, model used, fallback flag |
-| `agent_call_log` v1 | `call_id` | M5 | Agent, prompt, response, latency (ms), status, model |
-| `agent_failure_log` v1 | `call_id` | M5 | Failed LLM calls: error type, message, fallback used |
-| `drift_log` v1 | `event_id` | M5 | Time, metric, drift type (data/model), score, threshold, action taken |
+| `agent_call_log` v2 | `call_id` | M5 | Agent, prompt, response, latency (ms), status, model, tokens and free-plan requests left |
+| `agent_failure_log` v1 | `call_id` | M5 | Failed LLM calls and models that could not forecast: error type, message, fallback used |
+| `drift_log` v2 | `event_id` | M5 | Time, metric, drift type (data/model), score, threshold, action taken |
 
 The local Feature Store stores the same observability groups as per-group Parquet
 files; each group is schema-fingerprinted and validated before upsert. `train`
 records its validation-gated champion version and a durable promotion decision,
 then writes a SHAP explanation for the selected tabular model's 24-hour output.
-The monitoring helpers report PSI/KS data drift, recent forecast RMSE drift,
+The monitoring helpers report seasonal data drift, recent forecast error drift,
 input freshness, duplicate timestamps, missingness and physical-range violations.
 
 **Why labels live in their own group.** A feature row the hourly run served with a complete window is never rewritten, so training sees exactly the features inference saw. Labels arrive 24 h later in `weather_targets`. A label is written only when its hour was observed, and each `target_*` value is blanked when any observation it depends on was imputed at the label hour (for example, the air source missed the hour while the weather source reported it). Otherwise a carried-forward value would become a label that equals the lag features and rewards persistence.
@@ -98,7 +98,7 @@ A change fails a test until the version is bumped and a new entry is added. Old 
 - Schemas equal the `build_features` output; a changed schema or changed feature values fail until the version is bumped; validation rejects bad frames.
 - `MemoryStore` (upsert semantics, optional write-to-read delay) stands in for Hopsworks in unit tests; the adapter is tested against a fake client (read retries, lookup errors, feature view deferral).
 
-**Hopsworks behaviour: checked vs assumed.** Checked against the hopsworks 5.2.5 client source: `insert` defaults to upsert, `write_options={"wait_for_job": ...}`, `get_feature_group` returns `None` for a missing group, `get_or_create_feature_group` returns an unsaved group, and the signatures of `Query.join`, `get_or_create_feature_view` and `login`. Assumed, and not yet run against a live project: that upserts on a Delta group replace changed values, that naive-UTC filters select the right hours, how long writes take to become readable, the use of helper columns from the joined group, and the cost of one materialisation job per insert (about 4 per hourly run). The integration test checks these once credentials exist.
+**Hopsworks behaviour: checked vs assumed.** Checked against the hopsworks 5.2.5 client source: `insert` defaults to upsert, `write_options={"wait_for_job": ...}`, `get_feature_group` returns `None` for a missing group, `get_or_create_feature_group` returns an unsaved group, and the signatures of `Query.join`, `get_or_create_feature_view` and `login`. Verified against a live project on `*_test` groups (15 December 2026): upserts replace changed values, time filters select the right hours, new rows are readable in about 2 s, and an hourly run takes about 5 minutes.
 - One integration test (`RUN_HOPSWORKS_INTEGRATION=1`) writes to and reads back from `*_test` groups, re-inserts without duplicates, then deletes them.
 
 ---
@@ -149,7 +149,7 @@ Every model forecasts **h = 1..24 hours** ahead from an origin hour t, using onl
 **Labels.** Labels for horizon h are the observed values at t + h from `weather_features`. For h = 24 they equal the `weather_targets` labels (a test checks this). A label is missing when any input it depends on was imputed at t + h, using the same rule as `core.TARGET_INPUT_BITS`.
 
 **Splits.**
-- Chronological: train | validation (60 days) | test (60 days).
+- Chronological: four 21-day validation folds spread over the year, then a 60-day test.
 - With an **embargo**: an origin belongs to a period only if all 24 of its labels fall inside it.
 - Origins must have a complete window and every feature present (`select_training_rows` rules).
 
@@ -169,9 +169,10 @@ Every model forecasts **h = 1..24 hours** ahead from an origin hour t, using onl
 
 **Selection and testing:**
 1. Each family is tuned on validation.
-2. The target's model is the one with the best validation score on its primary metric (RMSE, Brier score or angular MAE).
-3. Every family is then scored on the test period walk-forward: refit before each of 2 folds on all data up to it. The test period is never used for a choice.
-4. The selected configuration is refit on all data and saved.
+2. Each learned family is blended with the current value for the first hours (`models/blend.py`). A fold is scored with a blend learned on the other folds.
+3. The target's model is the one with the best validation score on its primary metric (RMSE, Brier score or angular MAE).
+4. Every family is then scored on the test period walk-forward: refit before each of 2 folds on all data up to it. The test period is never used for a choice.
+5. The selected configuration is refit on all data and saved.
 
 **Metrics:**
 - RMSE, MAE and R² for every regression target.
@@ -225,9 +226,9 @@ START → load_state → forecast_agent → alert_agent ─┬─ (new alert or 
 | Agent | Trigger | Behaviour | LLM? |
 |---|---|---|---|
 | **Forecast** | Hourly, after ingestion | Load latest features + best models, predict 24 h ahead, write to `forecasts` | No |
-| **Alert** | Every run | Fixed threshold rules for all six metrics (e.g. AQI > 150, temp > 40 °C, UV ≥ 8, wind > 17 m/s, precip > 10 mm/h); LLM writes audience-specific text | Yes, with **template fallback** |
+| **Alert** | Every run | Hazard limits for all six metrics (e.g. AQI > 150, temp > 40 °C, UV ≥ 8, wind > 17 m/s, precip > 10 mm/h), each with the forecast value that calls for a warning (`docs/evaluation/alerts.md`); LLM writes audience-specific text | Yes, with **template fallback** |
 | **Weather Report** | Daily at 06:00 local, or after a new alert | News-style report from forecasts + alerts | Yes, with **template fallback** |
-| **Drift** | Every run | Data drift: PSI/KS of the last 7 days of live features vs the training distribution. Model drift: rolling RMSE of matured forecasts ÷ validation RMSE. Crossing a threshold → log, notify, dispatch the training workflow | No |
+| **Drift** | Every run | Data drift: weekly average and spread of each signal against past weeks of the same season, in standard deviations (`docs/evaluation/drift.md`). Model drift: error of last week's forecasts ÷ validation error. Crossing a threshold → log, start the training workflow, open a GitHub issue | No |
 
 **LLM resilience:** primary Groq model → fallback Groq model → deterministic template. Every attempt goes to `agent_call_log`; failures also go to `agent_failure_log`.
 
@@ -243,19 +244,19 @@ START → load_state → forecast_agent → alert_agent ─┬─ (new alert or 
 
 | Workflow | Trigger | Job |
 |---|---|---|
-| `ci.yml` | Push / PR to `dev`, `staging`, `main` | Dependency audit, Ruff, coverage-enabled pytest, Docker validation |
+| `ci.yml` | Push / PR to `dev`, `staging`, `main` | Three jobs: `lint-test` (Ruff, pytest with coverage), `dependency-audit`, `docker` |
 | `feature-pipeline.yml` | Hourly ingest, daily gap repair, manual maintenance | Ingest → features → labels → agents |
-| `training-pipeline.yml` | `cron: '30 2 * * *'`, `repository_dispatch: drift-detected`, manual | Train, evaluate, register, run agents, save reports |
+| `training-pipeline.yml` | `cron: '30 2 * * *'`, started by the Drift Agent, manual | Train, evaluate, register, run agents, save reports |
 
-All secrets come from repository secrets. Actions are pinned to commit SHAs and each workflow gets least-privilege `permissions:`.
+All secrets come from repository secrets. The Drift Agent uses the run's own short-lived GitHub token. Every requirements file installs the versions in `constraints.txt`. Actions are pinned to commit SHAs and each workflow gets least-privilege `permissions:`.
 
 **Testing gates: nothing is pushed or merged unless the tests pass**
 
 | Gate | Where | Blocks |
 |---|---|---|
 | `pre-push` hook (`.githooks/pre-push`) | Local machine | `git push` when `ruff check` or `pytest` fails |
-| CI `lint-test` job | GitHub Actions | Marks the PR red |
-| Branch protection on `dev`, `staging`, `main` | GitHub | Merging a PR until `lint-test` passes; direct pushes; also applies to admins |
+| CI `lint-test`, `docker` and `dependency-audit` jobs | GitHub Actions | Mark the PR red |
+| Branch protection on `dev`, `staging`, `main` | GitHub | Merging a PR until all three CI jobs pass; direct pushes; also applies to admins |
 
 Every PR uses the template in `.github/pull_request_template.md`, which has a required **Testing** section.
 
@@ -307,9 +308,8 @@ Scheduled workflows run on the default branch (`main`) only.
 | M10 | `feature/deployment` | Docker Compose services (API, dashboard, pipeline) | Compose up, health checks |
 | M11 | `docs/release` | End-to-end verification and final documentation | Full-flow checks |
 
-M11 documentation is in `docs/RELEASE_READINESS.md`. It preserves verified results
-and explicitly separates them from live Hopsworks, credentialed API, Docker, CI,
-and public-deployment checks that remain externally blocked.
+M11 documentation: the project report (`docs/REPORT.md`), verified results and blockers
+(`docs/RELEASE_READINESS.md`) and the deployment guide (`docs/DEPLOYMENT.md`).
 
 ---
 
@@ -331,4 +331,4 @@ and public-deployment checks that remain externally blocked.
 
 - City: Lahore, Pakistan (31.5204, 74.3587), set through `CITY_*` in `.env` / repository variables, never in code
 - `OPENWEATHER_API_KEY`, `AQICN_API_TOKEN`, `HOPSWORKS_API_KEY` + project name, `GROQ_API_KEY`
-- A fine-grained GitHub token (`GH_DISPATCH_TOKEN`, Actions: write) so the Drift Agent can trigger retraining
+- No GitHub token: the workflows use the one GitHub gives each run

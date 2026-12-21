@@ -16,11 +16,15 @@ Never commit these. Locally they go in `.env`; in GitHub they are repository **s
 | `OPENWEATHER_API_KEY` | openweathermap.org → My API keys | Ingestion |
 | `AQICN_API_TOKEN` | aqicn.org/data-platform/token | Ingestion |
 | `GROQ_API_KEY` | console.groq.com → API keys | Agents, dashboard assistant |
-| `GH_DISPATCH_TOKEN` | GitHub → Fine-grained tokens, this repository only, Contents: read and write | Drift Agent, to request retraining |
 
 Repository **variables** (not secret): `CITY_NAME`, `CITY_LAT`, `CITY_LON`, `TIMEZONE`,
 `HOPSWORKS_PROJECT`, `LLM_MODEL`, `LLM_FALLBACK_MODEL`. Optional: `HOPSWORKS_HOST`,
 `VISIBILITY_TIMEOUT_SECONDS`, `DELAY_GRACE_HOURS`.
+
+The Drift Agent needs no GitHub secret. The workflows pass it the run's own token, which may only
+start workflows and open issues in this repository, and expires when the run ends. A
+`GH_DISPATCH_TOKEN` secret from an earlier setup is unused: delete it and revoke the token at
+GitHub → Settings → Developer settings.
 
 Set a secret without showing it in the terminal history:
 
@@ -32,8 +36,8 @@ gh variable set CITY_NAME --body "Lahore"
 To replace a leaked or old key: create the new key at the provider, run `gh secret set` again,
 update `.env` and the dashboard host, then delete the old key at the provider.
 
-Groq publishes a price per token for its models. Accounts on its free plan are rate limited
-instead of billed; check the plan at console.groq.com before turning the schedules on. Without
+Before any AI call, the app confirms that the Groq key is on the free plan, which is rate limited
+and never billed (`python -m agentweather.cli check-groq`). On any other plan, and without
 `GROQ_API_KEY` the agents use their standard templates.
 
 ## 2. First load of the Feature Store
@@ -86,8 +90,9 @@ After the release reaches `main`:
 
 4. Open every page once, then put the URL in the README.
 
-The assistant page is public, so anyone can use your Groq quota. Leave `GROQ_API_KEY` out to
-keep the page working with stored-data answers only.
+The assistant page is public. Each session has 10 questions, and all visitors together get
+`ASSISTANT_DAILY_CALLS` (40) AI calls a day; the rest of the free plan stays reserved for reports
+and alerts. Leave `GROQ_API_KEY` out to answer from stored data only.
 
 ## 5. API and dashboard with Docker
 
@@ -101,7 +106,8 @@ an authenticated proxy in front of it before exposing it.
 |---|---|
 | Dashboard → Forecast | "Updated" is less than 2 hours ago |
 | Dashboard → Alerts and agents | AI calls succeed; failures fall back to templates |
-| Dashboard → Drift | Few signals; a retraining request is followed by a training run |
+| Dashboard → Drift | Input checks pass; few signals; a retraining request is followed by a training run and a GitHub issue |
+| Actions → Feature pipeline | Green. A red agent step means a measure had no forecast; its log names the measure |
 | `python -m agentweather.cli check-gaps --days 30` | "no gaps" |
 
 **Roll back:** revert the release commit on `main`. Feature groups are versioned and writes are

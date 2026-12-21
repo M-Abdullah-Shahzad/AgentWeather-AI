@@ -1,91 +1,70 @@
-# AgentWeather Release Readiness
+# AgentWeather release readiness
 
-## Executable status
+**Status on 21 December 2026: not releasable.** Everything that can be checked without a release
+has been checked. One security finding blocks the release, and it can only be fixed by Hopsworks.
+The full audit is in [PROJECT_AUDIT_REPORT.md](PROJECT_AUDIT_REPORT.md).
 
-The implementation is present for M1–M10: ingestion and backfill, feature store,
-training and registry, SHAP and monitoring, LangGraph agents, FastAPI, Streamlit,
-GitHub Actions, and Docker Compose.
+## Release checklist
 
-The repository is not promoted to `staging` or `main` until the remaining external
-checks below are complete.
+| # | Item | Status |
+|---|---|---|
+| 1 | Lint and full test suite pass | **Done**: 368 passed, 2 skipped, 94% coverage |
+| 2 | Tests pass inside the Docker image | **Done**: 357 passed, 13 skipped by design |
+| 3 | Images build, run as non-root and contain no `.env` | **Done** |
+| 4 | Compose stack serves the API and all dashboard pages | **Done**: 12 endpoints, 7 pages, no errors |
+| 5 | Live data, AI text and Hopsworks work | **Done**: see "Verified live" |
+| 6 | Alerts and drift detection measured on unseen data | **Done**: [alerts](evaluation/alerts.md), [drift](evaluation/drift.md) |
+| 7 | Dependency audit passes | **Blocked**: `fsspec` (below) |
+| 8 | Required checks pass on PR #16 | **Blocked** by item 7 |
+| 9 | Owner approves the merge into `dev`, then `staging` and `main` | Waiting for items 7 and 8 |
+| 10 | Production Feature Store loaded; both workflows have run from `main` | After item 9 |
+| 11 | Dashboard deployed and its URL published | After item 10; needs the owner's Streamlit account |
+| 12 | Old `GH_DISPATCH_TOKEN` deleted and revoked | Owner action; the code no longer uses it |
 
-## Verified locally (14 December 2026)
+## Verified live (15 to 21 December 2026)
 
-- Live OpenWeather, AQICN and Open-Meteo ingestion succeeded with real keys. OpenWeather
-  One Call UV returned no data; Open-Meteo supplies UV instead.
-- On a copy of the local store with a 6-day gap, one run recovered 182 of 182 missing hours
-  and rewrote 22 feature rows. No hour was missing from the window afterwards.
-- The agent graph then wrote 192 forecasts starting at the current hour and 3 alerts. A
-  second run an hour later repeated none of them. The language model was stubbed to fail,
-  so the report and alerts used the standard templates.
-- A read-only Hopsworks login succeeded. The project has no feature groups yet.
-- All seven dashboard pages were opened in Chrome against that store.
-- The champions used above come from an earlier fast training run without SARIMAX or LSTM.
+- **Ingest:** every source answered on 21 December. After the computer had been off for 5 days, one
+  run recovered 124 of 124 missing hours.
+- **Agents:** 192 forecasts per run, each with confidence and typical error; alerts for three
+  audiences; daily report. Inside Docker as well.
+- **Groq, free plan only:** 51 of 51 calls succeeded, median 1.4 seconds. No paid model is ever
+  called; without a confirmed free plan the agents use templates.
+- **Hopsworks:** test tables and a test model only, deleted afterwards. See the audit, section 5.
+- **Not yet live:** the scheduled workflows, the retraining request and the drift issue on GitHub,
+  because GitHub runs scheduled workflows only from `main`.
 
-## Testing
+## Security: the `fsspec` finding
 
-- `ruff check .` and `pytest` pass. The only skipped test is the live Hopsworks integration
-  test, which needs `RUN_HOPSWORKS_INTEGRATION=1`.
-- Every fixed defect has a regression test.
-- Workflow tests verify secret scoping, no expression injection in shell scripts, and
-  full-SHA action pins.
+`pip-audit` reports `PYSEC-2026-4217` for `fsspec 2025.10.0`: code execution when a program opens a
+hostile Kerchunk reference file. The fix is in `fsspec 2026.6.0`.
 
-## Security dependency status
+Hopsworks needs `fsspec<2025.12.0`. This holds for every release up to 5.3.1 (17 December 2026) and
+for its `main` branch, checked on 21 December. Installing the fixed `fsspec` anyway would break the
+package's declared requirements; ignoring the finding would hide it. Neither is done.
 
-Hopsworks 5.2.5 and 5.3.0 (14 December 2026, the newest release) declare
-`fsspec<2025.12.0`. `pip-audit` resolves
-`fsspec 2025.10.0` and reports `PYSEC-2026-4217` / `CVE-2026-104851`, fixed in
-`fsspec 2026.6.0`. The fixed package conflicts with Hopsworks' declared range,
-and Hopsworks 5.2.4, 5.2.5 and 5.3.0 use the same cap. The current Hopsworks upstream
-`python/pyproject.toml` also retains this bound, so installing from its unreleased
-main branch would not resolve it.
+AgentWeather never opens reference files, which lowers the practical risk. The vulnerable package
+is still installed, so the audit fails, and it will keep failing until one of these happens:
 
-The advisory describes high-severity code execution through
-`fsspec.implementations.reference.ReferenceFileSystem` when a caller opens a
-hostile Kerchunk reference document. AgentWeather's configured Open-Meteo,
-OpenWeather, and AQICN ingestion paths do not open reference files, but that
-does not make the vulnerable installed dependency safe or make its audit finding
-go away.
+1. Hopsworks releases a version that allows `fsspec>=2026.6.0`; or
+2. the owner approves replacing the Hopsworks client with another supported and tested integration.
 
-No supported Hopsworks version currently permits the patched `fsspec`. Forcing
-the patched version would contradict the SDK's declared dependency constraint;
-editing package metadata or ignoring the finding would conceal that conflict.
-Neither is used here. The runtime audit remains blocking until Hopsworks ships
-a compatible release or a supported, tested alternative replaces that client.
+The audit runs as its own CI job, `dependency-audit`. `dev`, `staging` and `main` require it, together
+with `lint-test` and `docker`. Admins are bound by the same rule. Pull requests cannot be merged
+while the audit fails.
 
-The CI audit is intentionally blocking. It is not suppressed or weakened.
-`requirements-ci.txt` is audited separately and has no known vulnerability.
-The audit covers all five requirements files and reports every finding before failing.
-Lint and tests run even when the audit fails, and the job still fails.
+## Repository settings
 
-## External blockers
+| Setting | Value |
+|---|---|
+| Required checks on `dev`, `staging`, `main` | `lint-test`, `docker`, `dependency-audit`; branch must be up to date |
+| Rules apply to admins | Yes |
+| Force pushes and branch deletion | Off |
+| Secret scanning and push protection | On |
+| Vulnerability alerts and Dependabot security updates | On |
+| Dependabot version updates | Python (root and dashboard), GitHub Actions, Docker; into `dev` |
 
-The following are not verified yet:
+## Secrets and variables
 
-- Hopsworks writes, read latency and model registry promotion.
-- Groq text generation. The earlier default models were retired; the defaults are now
-  `openai/gpt-oss-120b` and `openai/gpt-oss-20b`, which the account lists but which have
-  not been called.
-- The scheduled workflows, including the CPU Torch install for LSTM training.
-- Public dashboard deployment and URL.
-
-The Docker CI job on PR #16 successfully built and tested the image, validated
-Compose, ran the pipeline smoke test, and checked that the image runs as
-non-root without `.env` files. Docker Desktop's local daemon had previously
-returned an HTTP 500/connection reset; hosted CI is the successful Docker
-verification.
-
-## Remaining release actions
-
-1. Keep PR #15 and PR #16 unmerged until the dependency audit is clean. Use
-   Hopsworks only after its package metadata supports patched `fsspec`, or replace
-   it with an independently supported and tested integration.
-2. Set the new Groq model IDs in `.env` and the repository variables, then confirm one run
-   writes its report with a language model.
-3. Configure repository secrets and variables for live ingestion and training.
-4. Run the live Hopsworks integration test with
-   `RUN_HOPSWORKS_INTEGRATION=1`.
-5. Docker build and container tests have passed in GitHub Actions; repeat them
-   after any dependency or deployment changes.
-6. Run the deployed dashboard smoke test and publish the public URL.
-7. Merge only when lint, tests, Docker, and the dependency audit are green.
+Set in GitHub without exposing their values; see [DEPLOYMENT.md](DEPLOYMENT.md) for the full list.
+The workflows use their own short-lived GitHub token for retraining requests and drift issues, so no
+personal token is needed.
