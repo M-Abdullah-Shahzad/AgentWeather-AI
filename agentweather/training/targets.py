@@ -25,6 +25,8 @@ class Target:
     upper: float | None = None
     # MAPE is reported only where values stay well away from zero
     mape: bool = False
+    # A dry season leaves persistence almost no error to compare with (see relative())
+    mostly_zero: bool = False
 
     @property
     def outputs(self) -> int:
@@ -43,7 +45,13 @@ TARGETS: tuple[Target, ...] = (
         60,
     ),
     Target(
-        "precip_mm", ("precip_mm",), TARGET_INPUT_BITS["target_precip_mm"], "regression", "mm/h", 0
+        "precip_mm",
+        ("precip_mm",),
+        TARGET_INPUT_BITS["target_precip_mm"],
+        "regression",
+        "mm/h",
+        0,
+        mostly_zero=True,
     ),
     Target(
         "rain_probability",

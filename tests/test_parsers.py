@@ -10,7 +10,7 @@ DT = 1765123456  # 2025-12-07 16:04:16 UTC
 def test_openweather_current_weather():
     payload = {
         "dt": DT,
-        "main": {"temp": 21.5, "humidity": 60, "pressure": 1012},
+        "main": {"temp": 21.5, "humidity": 60, "pressure": 1016, "grnd_level": 991},
         "wind": {"speed": 3.2, "deg": 270},
         "clouds": {"all": 40},
         "rain": {"1h": 0.8},
@@ -20,6 +20,12 @@ def test_openweather_current_weather():
     assert row["temperature_c"] == 21.5
     assert row["precip_mm"] == 0.8
     assert row["wind_dir_deg"] == 270
+    assert row["pressure_hpa"] == 991  # surface pressure, like the training history
+
+
+def test_openweather_sea_level_pressure_is_never_used_as_surface_pressure():
+    payload = {"dt": DT, "main": {"temp": 10, "pressure": 1016}, "wind": {}}
+    assert pd.isna(openweather.parse_current_weather(payload).iloc[0]["pressure_hpa"])
 
 
 def test_openweather_no_rain_key_means_zero():
@@ -101,3 +107,32 @@ def test_openmeteo_current_uv_uses_measurement_time():
     df = openmeteo.parse_current_uv({"current": {"time": "2026-12-07T15:45", "uv_index": 1.5}})
     assert df.iloc[0]["ts"] == pd.Timestamp("2026-12-07 15:00", tz="UTC")
     assert openmeteo.parse_current_uv({"current": {}}) is None
+
+
+def test_openweather_requests_send_the_location_and_read_each_endpoint(monkeypatch):
+    asked = []
+    replies = {
+        "/2.5/weather": {
+            "dt": DT,
+            "main": {"temp": 20.0, "humidity": 50, "pressure": 1010},
+            "wind": {"speed": 2.0, "deg": 90},
+            "clouds": {"all": 10},
+        },
+        "/2.5/air_pollution": {"list": [{"dt": DT, "components": {"pm2_5": 12.0}}]},
+        "/2.5/air_pollution/history": {"list": [{"dt": DT, "components": {"pm2_5": 11.0}}]},
+        "/3.0/onecall": {"current": {"dt": DT, "uvi": 4.2}},
+    }
+
+    def get_json(url, params, *args, **kwargs):
+        path = url.split("/data", 1)[1]
+        asked.append((path, params["lat"], params["lon"]))
+        return replies[path]
+
+    monkeypatch.setattr(openweather, "get_json", get_json)
+    hour = pd.Timestamp(DT, unit="s", tz="UTC")
+    assert openweather.fetch_current_weather(1.0, 2.0, "k")["temperature_c"].iloc[0] == 20.0
+    assert openweather.fetch_air_pollution(1.0, 2.0, "k")["pm2_5"].iloc[0] == 12.0
+    past = openweather.fetch_air_pollution_history(1.0, 2.0, "k", hour, hour)
+    assert past["pm2_5"].iloc[0] == 11.0
+    assert openweather.fetch_uv_onecall(1.0, 2.0, "k")["uv_index"].iloc[0] == 4.2
+    assert len(asked) == 4 and {a[1:] for a in asked} == {(1.0, 2.0)}

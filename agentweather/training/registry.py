@@ -1,16 +1,129 @@
-"""Model Registry: local champion state plus optional Hopsworks registration."""
+"""Model Registry: local champion state plus optional Hopsworks registration.
+
+The promotion score is validation error relative to persistence on the same folds. A raw
+error is not comparable between runs: their folds cover different dates, so a model
+validated in an easy season would hold its place for ever.
+"""
 
 import json
 import logging
 import math
 import re
 import shutil
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from agentweather.config import Settings
 
 log = logging.getLogger(__name__)
+
+# The same model refit on newer data replaces a champion of this age even without a better
+# score, so the deployed parameters never fall far behind the data.
+MAX_CHAMPION_AGE = timedelta(days=30)
+
+# Yearly mean or spread moving by more than this share of the spread: history was revised
+REVISED_HISTORY_SHIFT = 0.05
+
+
+def history_revised(old: dict | None, new: dict | None) -> bool:
+    """Whether the target's history differs from what the champion was trained on (see
+    artifacts.history_levels). Scores on different histories cannot be compared: in Lahore
+    two pollution providers give AQI series of very different difficulty."""
+    if not new:
+        return False
+    shared = set(old or {}) & set(new)
+    if not shared:
+        return True
+    return any(
+        abs(before - after) > REVISED_HISTORY_SHIFT * max(new[year][1], 1e-9)
+        for year in shared
+        for before, after in zip(old[year], new[year], strict=True)
+    )
+
+
+def other_sklearn(old: str | None, new: str | None) -> bool:
+    """Whether two scikit-learn versions differ in their minor version. Saved models cannot
+    be loaded across one, so such a champion must be replaced."""
+    if not old or not new:
+        return False
+    return old.split(".")[:2] != new.split(".")[:2]
+
+
+def _sklearn(metadata: dict[str, Any]) -> str | None:
+    return (metadata.get("libraries") or {}).get("scikit-learn")
+
+
+def promotion_metric(metric: str) -> str:
+    """Registry name of `metric` expressed relative to persistence."""
+    return f"{metric}_vs_persistence"
+
+
+@dataclass(frozen=True)
+class Incumbent:
+    model: str | None
+    score: float | None  # None: registered without a comparable score
+    trained_at: datetime | None
+    history_revised: bool = False
+    other_sklearn: bool = False
+    same_method: bool = True  # trained the way this code trains (artifacts.METHOD)
+
+
+def decide(
+    incumbent: Incumbent | None,
+    candidate_model: str,
+    candidate_score: float,
+    same_folds: dict[str, float] | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, float | None, str]:
+    """(promote, incumbent score used, reason). `same_folds` holds this run's score per
+    model family: when the incumbent's family is in it, both are judged on equal data."""
+    if incumbent is None:
+        return True, None, "new target champion"
+    if incumbent.other_sklearn:
+        return True, None, "champion was saved by another scikit-learn version"
+    if incumbent.history_revised:
+        return True, None, "champion was trained on a different version of the history"
+    score = incumbent.score
+    if incumbent.model != candidate_model and incumbent.same_method:
+        rescored = (same_folds or {}).get(incumbent.model or "")
+        if rescored is not None and math.isfinite(rescored):
+            score = rescored
+    if score is None:
+        return True, None, "champion has no comparable score"
+    if candidate_score < score:
+        return True, score, "validation score improved"
+    age = (now or datetime.now(UTC)) - incumbent.trained_at if incumbent.trained_at else None
+    if incumbent.model == candidate_model and age is not None and age > MAX_CHAMPION_AGE:
+        return True, score, f"refit of a champion older than {MAX_CHAMPION_AGE.days} days"
+    return False, score, "validation score did not improve"
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
+def open_hopsworks_registry(settings: Settings):
+    key = settings.hopsworks_api_key.get_secret_value()
+    if not key or not settings.hopsworks_project:
+        raise RuntimeError("Hopsworks credentials are required for the managed model registry")
+    import hopsworks
+
+    kwargs = {"project": settings.hopsworks_project, "api_key_value": key}
+    if settings.hopsworks_host:
+        kwargs["host"] = settings.hopsworks_host
+    return hopsworks.login(**kwargs).get_model_registry()
+
+
+def hopsworks_champion(registry, target: str):
+    """The newest version: only promoted models are registered, so it is the champion."""
+    versions = registry.get_models(f"agentweather_{target}") or []
+    return max(versions, key=lambda model: int(model.version), default=None)
 
 
 class RegistryDecision:
@@ -77,6 +190,7 @@ class LocalModelRegistry:
         candidate_score: float,
         run_dir: str | Path,
         metadata: dict[str, Any],
+        same_folds: dict[str, float] | None = None,
     ) -> RegistryDecision:
         if not re.fullmatch(r"[a-z0-9_]+", target):
             raise ValueError(f"invalid model target name: {target}")
@@ -84,8 +198,23 @@ class LocalModelRegistry:
             raise ValueError("candidate validation score must be finite")
         state = self._state()
         champion = state.get(target)
-        champion_score = champion.get("score") if champion else None
-        promoted = champion_score is None or candidate_score < champion_score
+        incumbent = None
+        if champion:
+            stored = champion.get("metadata", {})
+            incumbent = Incumbent(
+                champion.get("model"),
+                champion.get("score")
+                if champion.get("metric") == metric
+                # registered before scores were relative to persistence
+                else stored.get("validation_relative_to_persistence"),
+                _parse_time(stored.get("trained_at")),
+                history_revised(stored.get("history_levels"), metadata.get("history_levels")),
+                other_sklearn(_sklearn(stored), _sklearn(metadata)),
+                stored.get("method") == metadata.get("method"),
+            )
+        promoted, champion_score, reason = decide(
+            incumbent, model_name, candidate_score, same_folds
+        )
         if promoted:
             run_id = metadata.get("run_id")
             if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
@@ -100,6 +229,8 @@ class LocalModelRegistry:
                 json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8"
             )
             shutil.copy2(source / "model.joblib", target_dir / "model.joblib")
+            if (source / "explanation.json").is_file():
+                shutil.copy2(source / "explanation.json", version_dir / "explanation.json")
             entry = {
                 "target": target,
                 "model": model_name,
@@ -113,13 +244,6 @@ class LocalModelRegistry:
             }
             state[target] = entry
             self._write(state)
-            reason = (
-                "new target champion"
-                if champion_score is None
-                else "validation score improved"
-            )
-        else:
-            reason = "validation score did not improve"
         decision = RegistryDecision(
             target, promoted, model_name, metric, candidate_score, champion_score, reason
         )
@@ -148,55 +272,53 @@ class HopsworksModelRegistry:
         candidate_score: float,
         run_dir: str | Path,
         metadata: dict[str, Any],
+        same_folds: dict[str, float] | None = None,
     ) -> dict[str, Any]:
-        key = self.settings.hopsworks_api_key.get_secret_value()
-        if not key or not self.settings.hopsworks_project:
-            raise RuntimeError("Hopsworks credentials are required for the managed model registry")
-        import hopsworks
-
-        project = hopsworks.login(
-            project=self.settings.hopsworks_project,
-            api_key_value=key,
-            host=self.settings.hopsworks_host or None,
-        )
-        mr = project.get_model_registry()
-        name = f"agentweather-{target}"
-        incumbent = mr.get_best_model(name=name, metric=metric, direction="min")
-        incumbent_score = (
-            (incumbent.training_metrics or {}).get(metric) if incumbent is not None else None
-        )
-        if incumbent_score is not None and candidate_score >= float(incumbent_score):
-            decision = RegistryDecision(
-                target,
-                False,
-                model_name,
-                metric,
-                candidate_score,
-                float(incumbent_score),
-                "validation score did not improve",
+        if not math.isfinite(candidate_score):
+            raise ValueError("candidate validation score must be finite")
+        mr = open_hopsworks_registry(self.settings)
+        champion = hopsworks_champion(mr, target)
+        incumbent = None
+        if champion is not None:
+            try:
+                about = json.loads(champion.description or "{}")
+            except json.JSONDecodeError:
+                about = {}
+            score = (champion.training_metrics or {}).get(metric)
+            incumbent = Incumbent(
+                about.get("model"),
+                None if score is None else float(score),
+                _parse_time(about.get("trained_at")),
+                history_revised(about.get("history_levels"), metadata.get("history_levels")),
+                other_sklearn(about.get("scikit_learn"), _sklearn(metadata)),
+                about.get("method") == metadata.get("method"),
             )
-            log.info("registry %s kept existing Hopsworks version %s", target, incumbent.version)
+        promoted, incumbent_score, reason = decide(
+            incumbent, model_name, candidate_score, same_folds
+        )
+        decision = RegistryDecision(
+            target, promoted, model_name, metric, candidate_score, incumbent_score, reason
+        )
+        if not promoted:
+            log.info("registry %s kept existing Hopsworks version %s", target, champion.version)
             return decision.to_dict()
+        # The description carries what later runs need to judge this version. (Tags would
+        # need schemas created in the project first.)
         model = mr.python.create_model(
-            name=name,
+            name=f"agentweather_{target}",
             metrics={metric: float(candidate_score)},
-            description=f"AgentWeather {target} champion from run {metadata.get('run_id')}",
-            tags=[
-                {"name": "target", "value": target},
-                {"name": "model_family", "value": model_name},
-                {"name": "run_id", "value": str(metadata.get("run_id", ""))},
-            ],
+            description=json.dumps(
+                {
+                    "model": model_name,
+                    "run_id": metadata.get("run_id"),
+                    "trained_at": metadata.get("trained_at"),
+                    "history_levels": metadata.get("history_levels"),
+                    "scikit_learn": _sklearn(metadata),
+                    "method": metadata.get("method"),
+                }
+            ),
         )
         model.save(str(Path(run_dir) / target))
-        decision = RegistryDecision(
-            target,
-            True,
-            model_name,
-            metric,
-            candidate_score,
-            float(incumbent_score) if incumbent_score is not None else None,
-            "new target champion" if incumbent is None else "validation score improved",
-        )
         log.info("registry %s promoted Hopsworks model version %s", target, model.version)
         return decision.to_dict()
 

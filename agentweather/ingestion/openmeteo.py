@@ -105,12 +105,14 @@ def fetch_current_uv(lat: float, lon: float) -> pd.DataFrame | None:
 RECENT_PAST_HOURS = 2
 
 
-def _recent(url: str, lat: float, lon: float, mapping: dict[str, str], **extra) -> pd.DataFrame:
+def _recent(
+    url: str, lat: float, lon: float, mapping: dict[str, str], past_hours: int, **extra
+) -> pd.DataFrame:
     params = {
         "latitude": lat,
         "longitude": lon,
         "hourly": ",".join(mapping),
-        "past_hours": RECENT_PAST_HOURS,
+        "past_hours": past_hours,
         "forecast_hours": 1,  # the current hour; later hours are dropped by max_ts anyway
         "timezone": "UTC",
         **extra,
@@ -118,11 +120,15 @@ def _recent(url: str, lat: float, lon: float, mapping: dict[str, str], **extra) 
     return parse_hourly(get_json(url, params), mapping)
 
 
-def fetch_recent_weather(lat: float, lon: float) -> pd.DataFrame:
-    """Weather for the current hour and the RECENT_PAST_HOURS before it."""
-    return _recent(FORECAST, lat, lon, _WEATHER_VARS, wind_speed_unit="ms")
+def fetch_recent_weather(
+    lat: float, lon: float, past_hours: int = RECENT_PAST_HOURS
+) -> pd.DataFrame:
+    """Weather for the current hour and the `past_hours` before it."""
+    return _recent(FORECAST, lat, lon, _WEATHER_VARS, past_hours, wind_speed_unit="ms")
 
 
-def fetch_recent_air_quality(lat: float, lon: float) -> pd.DataFrame:
-    """Pollutants and UV for the current hour and the RECENT_PAST_HOURS before it."""
-    return _recent(AIR_QUALITY, lat, lon, _AQ_VARS)
+def fetch_recent_air_quality(
+    lat: float, lon: float, past_hours: int = RECENT_PAST_HOURS
+) -> pd.DataFrame:
+    """Pollutants and UV for the current hour and the `past_hours` before it."""
+    return _recent(AIR_QUALITY, lat, lon, _AQ_VARS, past_hours)

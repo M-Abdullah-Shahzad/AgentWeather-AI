@@ -1,13 +1,23 @@
 # AgentWeather services. Hopsworks stays the managed Feature Store (remote);
-# hourly/daily scheduling stays in GitHub Actions. No local database is needed.
+# hourly/daily scheduling stays in GitHub Actions. Local mode shares a named
+# Parquet volume between the pipeline, API, and dashboard.
 #
-#   docker compose run --rm pipeline check-config   # show loaded settings (secrets: set/unset)
+#   docker compose up --build -d api dashboard      # start the API and dashboard
 #   docker compose run --rm pipeline collect        # one live collection run
 #   docker compose --profile test run --rm test     # ruff + pytest inside the image
 #
 # Development overrides (live source mount): add -f docker-compose.dev.yml
 
 name: agentweather
+
+# Each long-running service gets only the settings it uses, not the whole .env file. Blank
+# values count as unset.
+x-store: &store
+  FEATURE_STORE_BACKEND: ${FEATURE_STORE_BACKEND:-local}
+  HOPSWORKS_API_KEY: ${HOPSWORKS_API_KEY:-}
+  HOPSWORKS_PROJECT: ${HOPSWORKS_PROJECT:-}
+  HOPSWORKS_HOST: ${HOPSWORKS_HOST:-}
+  LOCAL_DATA_DIR: /app/data
 
 x-hardening: &hardening
   security_opt:
@@ -28,6 +38,79 @@ services:
     restart: "no"         # one-shot job; GitHub Actions does the scheduling
     volumes:
       - data:/app/data    # local Feature Store (FEATURE_STORE_BACKEND=local)
+    <<: *hardening
+
+  api:
+    build:
+      context: .
+      target: runtime
+    image: agentweather-app:local
+    environment:
+      <<: *store
+    entrypoint:
+      - uvicorn
+    command:
+      - agentweather.api.app:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      - data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    <<: *hardening
+
+  dashboard:
+    image: agentweather-app:local
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      <<: *store
+      CITY_NAME: ${CITY_NAME:-}
+      TIMEZONE: ${TIMEZONE:-}
+      # The Assistant's AI answers (Groq free plan)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+      ASSISTANT_DAILY_CALLS: ${ASSISTANT_DAILY_CALLS:-}
+      AGENTWEATHER_API_URL: http://api:8000
+      STREAMLIT_SERVER_HEADLESS: "true"
+      BROWSER_GATHER_USAGE_STATS: "false"
+    entrypoint:
+      - streamlit
+    command:
+      - run
+      - dashboard/app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
+    volumes:
+      - data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=2)"
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
     <<: *hardening
 
   test:

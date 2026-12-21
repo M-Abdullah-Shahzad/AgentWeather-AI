@@ -3,6 +3,7 @@
     python -m agentweather.cli check-config            # loaded settings, secrets as set/unset
     python -m agentweather.cli collect                 # one live collection, summary only
     python -m agentweather.cli check-hopsworks         # read-only Feature Store check
+    python -m agentweather.cli check-groq              # free plan and models (no tokens)
     python -m agentweather.cli ingest                  # hourly run: raw → features → labels
     python -m agentweather.cli backfill --start 2025-12-01 --end 2026-12-01
     python -m agentweather.cli backfill --fill-gaps --days 30
@@ -14,6 +15,7 @@ include request URLs); source status is reduced to its category.
 """
 
 import argparse
+import json
 import logging
 import sys
 from datetime import date
@@ -114,6 +116,16 @@ def cmd_check_hopsworks(s: Settings) -> int:
     return 0
 
 
+def cmd_check_groq(s: Settings) -> int:
+    from agentweather.agents.groq_free import verify_free_plan
+
+    active = verify_free_plan(s)
+    print("plan: free")
+    for model in (s.llm_model, s.llm_fallback_model):
+        print(f"{model}: {'active' if model in active else 'not available'}")
+    return 0 if {s.llm_model, s.llm_fallback_model} <= active else 1
+
+
 def cmd_ingest(s: Settings) -> int:
     from agentweather.pipelines.hourly import run_hourly
 
@@ -170,7 +182,8 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
     from agentweather.training.pipeline import TrainConfig, run_training
 
     logging.getLogger("agentweather.training").setLevel(logging.INFO)
-    features = _store(s).read(WEATHER_FEATURES)
+    store = _store(s)
+    features = store.read(WEATHER_FEATURES)
     if args.days:
         start = pd.Timestamp.now(tz="UTC") - pd.Timedelta(args.days, unit="D")
         features = features[features["ts"] >= start]
@@ -182,30 +195,35 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
     out = save_run(result, features, Path(s.local_data_dir) / "models" / "runs")
     from agentweather.training.explainability import explain_latest_forecast, save_explanation
     from agentweather.training.models.tabular import TabularForecaster
-    from agentweather.training.registry import open_model_registry
+    from agentweather.training.registry import open_model_registry, promotion_metric
+    from agentweather.training.results import store_results
 
-    registry = open_model_registry(s, Path(s.local_data_dir) / "models")
+    # Explanations first, so the registered artifact folder includes them
     for name, tr in result.results.items():
-        meta = __import__("json").loads(
-            (out / name / "metadata.json").read_text(encoding="utf-8")
-        )
-        metric = primary(tr.target)
-        score = tr.validation[tr.selected].overall[metric]
-        if hasattr(registry, "promote"):
-            decision = registry.promote(
-                name, tr.selected, metric, score, out, meta
-            )
-            if hasattr(decision, "to_dict"):
-                decision = decision.to_dict()
-            print(
-                f"registry {name}: "
-                f"{'promoted' if decision.get('promoted') else 'kept'} "
-                f"(score={score:.3f})"
-            )
-        if isinstance(tr.model, TabularForecaster):
+        if isinstance(getattr(tr.model, "base", tr.model), TabularForecaster):
             explanation = explain_latest_forecast(tr.model, features)
             path = save_explanation(explanation, out / name / "explanation.json")
             print(f"explanation {name}: {path}")
+    registry = open_model_registry(s, Path(s.local_data_dir) / "models")
+    for name, tr in result.results.items():
+        meta = json.loads((out / name / "metadata.json").read_text(encoding="utf-8"))
+        score = tr.validation_relative[tr.selected]
+        decision = registry.promote(
+            name,
+            tr.selected,
+            promotion_metric(primary(tr.target)),
+            score,
+            out,
+            meta,
+            same_folds=tr.validation_relative,
+        )
+        if hasattr(decision, "to_dict"):
+            decision = decision.to_dict()
+        print(
+            f"registry {name}: {'promoted' if decision['promoted'] else 'kept'} "
+            f"(score={score:.3f} of persistence; {decision['reason']})"
+        )
+    store_results(store, out)
     for name, tr in result.results.items():
         metric = primary(tr.target)
         value = tr.test[tr.selected].overall[metric]
@@ -214,10 +232,10 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_agents(s: Settings) -> int:
+def cmd_agents(s: Settings, refresh: bool = False) -> int:
     from agentweather.agents.graph import run_weather_graph
 
-    state = run_weather_graph(s, _store(s))
+    state = run_weather_graph(s, _store(s), refresh=refresh)
     print(
         f"agent_run={state['run_id']} forecasts={len(state['forecasts'])} "
         f"alerts={len(state['alerts'])} report={'yes' if state.get('report') else 'no'} "
@@ -225,7 +243,8 @@ def cmd_agents(s: Settings) -> int:
     )
     for note in state.get("monitoring_notes", []):
         print(f"monitoring note: {note}")
-    return 0
+    # Everything else was saved; the exit code makes a partial run visible to the scheduler
+    return 1 if state.get("failed_metrics") else 0
 
 
 def _date(text: str) -> date:
@@ -238,6 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("check-config")
     sub.add_parser("collect")
     sub.add_parser("check-hopsworks")
+    sub.add_parser("check-groq")
     sub.add_parser("ingest")
     bf = sub.add_parser("backfill")
     bf.add_argument("--start", type=_date)
@@ -246,7 +266,10 @@ def build_parser() -> argparse.ArgumentParser:
     bf.add_argument("--days", type=int, default=30)
     gaps = sub.add_parser("check-gaps")
     gaps.add_argument("--days", type=int, default=30)
-    sub.add_parser("agent-run")
+    agents = sub.add_parser("agent-run")
+    agents.add_argument(
+        "--refresh", action="store_true", help="write alerts and the report again now"
+    )
     tr = sub.add_parser("train")
     tr.add_argument("--fast", action="store_true", help="small grids (smoke runs)")
     tr.add_argument("--targets", help="comma-separated subset, e.g. aqi,temperature_c")
@@ -270,11 +293,12 @@ def main(argv: list[str] | None = None) -> int:
         "check-config": lambda: cmd_check_config(s),
         "collect": lambda: cmd_collect(s),
         "check-hopsworks": lambda: cmd_check_hopsworks(s),
+        "check-groq": lambda: cmd_check_groq(s),
         "ingest": lambda: cmd_ingest(s),
         "backfill": lambda: cmd_backfill(s, args),
         "check-gaps": lambda: cmd_check_gaps(s, args.days),
         "train": lambda: cmd_train(s, args),
-        "agent-run": lambda: cmd_agents(s),
+        "agent-run": lambda: cmd_agents(s, args.refresh),
     }
     try:
         return commands[args.command]()

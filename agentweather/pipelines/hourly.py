@@ -3,9 +3,12 @@
 For run hour H (feature hour F = H - 1, the newest hour whose observations are in):
 1. Collect live sources; write their rows to `raw_observations` (upsert).
 2. Read readable raw rows for [H - 192 h, H - 1 h] and add this run's rows.
-3. Classify every absent hour as delayed or missing (see quality.py).
+3. Fetch absent hours that no readable log accounts for from Open-Meteo, so an outage
+   does not leave lag features empty. Classify the rest as delayed or missing
+   (see quality.py).
 4. Build features with the shared transformation (core.build) and write:
-   * the feature row for F, plus repairs among the 24 h before F: rows written with
+   * the feature row for F, plus repairs among the 24 h before F (after an outage,
+     back to its first recovered hour): rows written with
      an incomplete window that are now complete, and rows that are missing entirely
      (e.g. an interrupted run) once no readable log says they were written;
    * label rows for t in [H - 48 h, H - 24 h] whose label hour was observed.
@@ -34,7 +37,7 @@ from agentweather.feature_store.schemas import (
 )
 from agentweather.feature_store.store import FeatureStore
 from agentweather.features.schema import TS
-from agentweather.ingestion.collect import Collection, collect_live
+from agentweather.ingestion.collect import Collection, collect_live, collect_recent
 from agentweather.pipelines import core
 from agentweather.pipelines.quality import classify_absent
 
@@ -135,15 +138,40 @@ def _written_feature_hours(logs: pd.DataFrame) -> set:
     return set(pd.to_datetime(done["run_hour"], utc=True) - core.FEATURE_LAG)
 
 
+def _recover(
+    settings: Settings,
+    store: FeatureStore,
+    catch_up: Callable[[Settings, pd.Timestamp, int], Collection],
+    hour: pd.Timestamp,
+    missing: set,
+    report: RunReport,
+    started_at: pd.Timestamp,
+) -> pd.DataFrame:
+    """Fetch and store raw rows for `missing` hours; rows of other hours are ignored."""
+    past_hours = int((hour - min(missing)) / core.HOUR)
+    raw, _ = core.raw_rows(catch_up(settings, hour, past_hours), report.run_id, started_at)
+    if raw.empty:
+        report.notes.append(f"could not recover {len(missing)} missing hours")
+        return raw
+    raw = raw[pd.to_datetime(raw[TS], utc=True).isin(missing)].reset_index(drop=True)
+    if not raw.empty:
+        report.rows_raw += store.insert(RAW_OBSERVATIONS, raw)
+        report.notes.append(f"recovered {raw[TS].nunique()} of {len(missing)} missing hours")
+    return raw
+
+
 def run_hourly(
     settings: Settings,
     store: FeatureStore,
     now: pd.Timestamp | None = None,
     *,
     collect: Callable[[Settings, pd.Timestamp], Collection] = collect_live,
+    catch_up: Callable[[Settings, pd.Timestamp, int], Collection] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> RunReport:
+    if catch_up is None and collect is collect_live:
+        catch_up = collect_recent
     started_at = pd.Timestamp.now(tz="UTC")
     hour = (now if now is not None else started_at).floor("h")
     feature_hour = hour - core.FEATURE_LAG
@@ -173,6 +201,23 @@ def run_hourly(
     all_hours = core.hours(read_start, hour)
     absent = {h for h in all_hours if h not in present}
     logs = store.read(INGESTION_LOG, read_start, hour)
+    # No readable log says these hours were written, so nobody is known to have them:
+    # fetch them now. Hours with a log only wait to become readable.
+    _, unlogged = classify_absent(absent, logs, hour, pd.Timedelta(0, unit="h"))
+    unlogged = {h for h in unlogged if h < hour}
+    repair_from = feature_hour - pd.Timedelta(REPAIR_HOURS, unit="h")
+    if unlogged and catch_up is not None:
+        recovered = _recover(settings, store, catch_up, hour, unlogged, report, started_at)
+        if not recovered.empty:
+            # Write feature rows for the whole outage, each with its own 7-day window
+            repair_from = min(repair_from, recovered[TS].min())
+            read_start = min(read_start, repair_from - pd.Timedelta(core.WINDOW_HOURS, unit="h"))
+            history = store.read(RAW_OBSERVATIONS, read_start, hour - core.HOUR)
+            logs = store.read(INGESTION_LOG, read_start, hour)
+            all_hours = core.hours(read_start, hour)
+            window_raw = core.merge_raw(history, recovered, raw_now)
+            present = set(pd.to_datetime(window_raw[TS], utc=True))
+            absent = {h for h in all_hours if h not in present}
     delayed, _missing = classify_absent(absent, logs, hour, grace)
     # This run's rows are in memory, so the run hour can't be delayed. If no source
     # stamped it (providers report their own measurement time), it is just missing.
@@ -184,21 +229,24 @@ def run_hourly(
     features = core.feature_rows(built, quality, "hourly", started_at)
 
     emit = {feature_hour}
-    repair_from = feature_hour - pd.Timedelta(REPAIR_HOURS, unit="h")
     recent = store.read(WEATHER_FEATURES, repair_from, feature_hour - core.HOUR)
     have = set(pd.to_datetime(recent[TS], utc=True)) if not recent.empty else set()
     stale = set(recent[~recent["window_complete"].astype(bool)][TS]) if have else set()
     complete_now = set(features[features["window_complete"]][TS])
     fixed = stale & complete_now
-    # Rows no run wrote (interrupted runs): the hour has raw data, it is old enough that
-    # a readable log would show the row was written, and none does. Rows that may only
-    # be delayed, and hours with no data at all (the backfill/live gap, which the
-    # backfill fills), are left alone.
+    # Rows no readable log says were written (interrupted or skipped runs) and whose raw
+    # data is here. Within the grace period the row may only be delayed, so it is
+    # rewritten only from a complete window: the upsert then cannot make it worse, and
+    # a forecast made right after an outage has yesterday's values. Hours with no data
+    # at all (the backfill/live gap, which the backfill fills) are left alone.
     written = _written_feature_hours(logs)
     lost = {
         h
         for h in core.hours(repair_from, feature_hour - core.HOUR)
-        if h in present and h not in have and h not in written and h <= hour - grace
+        if h in present
+        and h not in have
+        and h not in written
+        and (h <= hour - grace or h in complete_now)
     }
     if fixed:
         report.notes.append(f"repaired {len(fixed)} feature rows now complete")

@@ -37,6 +37,11 @@ from agentweather.training.pipeline import TargetResult, TrainingResult, skill
 
 LIBRARIES = ("numpy", "pandas", "scikit-learn", "statsmodels", "torch", "joblib")
 
+COMPLETE_YEAR_HOURS = 8500
+# How forecasts are built; raise it when scores of older champions stop being comparable.
+# 2: learned models are blended with the current value (models/blend.py)
+METHOD = 2
+
 
 def feature_contract() -> dict[str, Any]:
     """What the features must look like for a model to be valid on them."""
@@ -57,6 +62,18 @@ def data_hash(features: pd.DataFrame) -> str:
     df = features.sort_values("ts").reset_index(drop=True)
     cols = ["ts", *FEATURES]
     return hashlib.sha256(pd.util.hash_pandas_object(df[cols], index=False).values).hexdigest()[:16]
+
+
+def history_levels(features: pd.DataFrame, column: str) -> dict[str, list[float]]:
+    """{year: [mean, standard deviation]} of a target for each complete year. They only
+    change when stored history is revised, e.g. refetched from another provider."""
+    year = pd.to_datetime(features["ts"], utc=True).dt.year
+    stats = features.groupby(year)[column].agg(["mean", "std", "count"])
+    stats = stats[stats["count"] >= COMPLETE_YEAR_HOURS]
+    return {
+        str(y): [round(float(row["mean"]), 4), round(float(row["std"]), 4)]
+        for y, row in stats.iterrows()
+    }
 
 
 def _git_commit() -> str:
@@ -103,6 +120,7 @@ def target_metadata(
             "model": tr.selected,
             "family": tr.model.family,
             "params": tr.params.get(tr.selected, {}),
+            "method": METHOD,
             "primary_metric": metric,
             "validation": tr.validation[tr.selected].to_dict(),
             "validation_relative_to_persistence": tr.validation_relative[tr.selected],
@@ -217,6 +235,7 @@ def save_run(result: TrainingResult, features: pd.DataFrame, root: str | Path) -
         folder.mkdir()
         joblib.dump(tr.model, folder / "model.joblib", compress=3)
         meta = target_metadata(tr, result, run_id, hash_, trained_at.isoformat())
+        meta["history_levels"] = history_levels(features, tr.target.columns[0])
         (folder / "metadata.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     rep = report(result, run_id, hash_)
     (out / "report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")

@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 
 from agentweather.training.dataset import FEATURES, prepare, stack
+from agentweather.training.models.blend import HorizonBlend
 from agentweather.training.models.tabular import TabularForecaster
 
 
@@ -63,9 +64,14 @@ def save_explanation(explanation: dict[str, Any], path: str | Path) -> Path:
 
 
 def explain_latest_forecast(
-    model: TabularForecaster, features, max_background: int = 100
+    model: TabularForecaster | HorizonBlend, features, max_background: int = 100
 ) -> dict[str, Any]:
-    """Explain the 24-hour output at the latest complete feature origin."""
+    """Explain the 24-hour output at the latest complete feature origin. Of a blend, the
+    learned model is explained; its share of the current value is reported beside it."""
+    now_share = 0.0
+    if isinstance(model, HorizonBlend):
+        now_share = model.weight * float(np.exp(-23 / model.decay_h))
+        model = model.base
     if model.target is None:
         raise RuntimeError("model must be fitted before it can be explained")
     frame = prepare(features)
@@ -98,4 +104,5 @@ def explain_latest_forecast(
     )
     result["origin"] = origin[0].isoformat()
     result["horizon_hours"] = 24
+    result["now_share"] = now_share
     return result

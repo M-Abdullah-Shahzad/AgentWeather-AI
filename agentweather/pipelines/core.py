@@ -38,14 +38,16 @@ HORIZON = pd.Timedelta(FORECAST_HORIZON_HOURS, unit="h")
 # always have it; writing H - 1 keeps live rows built from the same kind of data.
 FEATURE_LAG = HOUR
 
-# Highest priority first. Live and historical sources never disagree on order, so a
+# Highest priority first. The sources the training history is built from come first, so a
+# live hour looks like the hours the models learned from; current readings from the other
+# sources fill what those lack. Live and historical sources never disagree on order, so a
 # window mixing backfilled and live hours fuses exactly as each would on its own.
 SOURCE_PRIORITY = [
+    "openmeteo_weather",
+    "owm_air_history",
     "owm_weather",
     "owm_air",
     "owm_uv",
-    "owm_air_history",
-    "openmeteo_weather",
     "openmeteo_uv",
     "openmeteo_air",
     "aqicn",

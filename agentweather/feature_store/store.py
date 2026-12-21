@@ -19,6 +19,7 @@ from agentweather.config import Settings
 from agentweather.feature_store.schemas import (
     FEATURE_GROUPS,
     WEATHER_FEATURES,
+    WEATHER_FV,
     WEATHER_TARGETS,
     FeatureGroupSpec,
     FeatureViewSpec,
@@ -241,6 +242,7 @@ class HopsworksStore:
             return
         left = [TS, *fv.features, "window_complete", "imputed_flags"]
         right = [*fv.labels, "target_imputed_flags"]
+        fv = fv.with_suffix(self.suffix)
         query = features.select(left).join(targets.select(right), on=[TS], join_type="left")
         self.connect().get_or_create_feature_view(
             name=fv.name,
@@ -262,17 +264,24 @@ class HopsworksStore:
         for spec in FEATURE_GROUPS:
             s = self._spec(spec)
             report[f"{s.name}_v{s.version}"] = "exists" if self._existing(spec) else "not created"
-        try:
-            fv = fs.get_feature_view("weather_fv", version=1)
-        except Exception:  # noqa: BLE001
-            fv = None
-        report["weather_fv_v1"] = "exists" if fv else "not created"
+        view = WEATHER_FV.with_suffix(self.suffix)
+        found = self._feature_view(view)
+        report[f"{view.name}_v{view.version}"] = "exists" if found else "not created"
         return report
 
+    def _feature_view(self, view: FeatureViewSpec) -> Any:
+        try:
+            return self.connect().get_feature_view(view.name, version=view.version)
+        except Exception:  # noqa: BLE001 - the client raises when a view does not exist
+            return None
+
     def delete_groups(self) -> None:
-        """Delete this store's feature groups. Only allowed for suffixed (test) groups."""
+        """Delete this store's feature view and groups. Only for suffixed (test) stores."""
         if not self.suffix:
             raise RuntimeError("refusing to delete production feature groups")
+        view = self._feature_view(WEATHER_FV.with_suffix(self.suffix))
+        if view is not None:  # first: it reads from the groups
+            view.delete()
         for spec in FEATURE_GROUPS:
             fg = self._existing(spec)
             if fg is not None:

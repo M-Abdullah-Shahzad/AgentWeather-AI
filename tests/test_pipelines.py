@@ -359,6 +359,16 @@ def test_hourly_run_records_visibility_in_log():
 # --- gaps (the 5-day backfill/live gap) ------------------------------------------------
 
 
+def add_feature_rows(store, until=None):
+    raw = store.read(RAW_OBSERVATIONS)
+    present = set(raw["ts"])
+    start, end = min(present), until or max(present)
+    built = core.build(raw, start, end)
+    quality = core.window_quality(core.hours(start, end), present, set())
+    rows = core.feature_rows(built, quality, "backfill", end)
+    store.insert(WEATHER_FEATURES, rows[rows["ts"].isin(present)])
+
+
 def test_gap_ranges_and_fill_gaps_range():
     present = set(hours_back(10, H0)) - {H0 - 3 * HOUR, H0 - 4 * HOUR, H0 - 8 * HOUR}
     gaps = gap_ranges(present, H0 - 9 * HOUR, H0)
@@ -368,9 +378,15 @@ def test_gap_ranges_and_fill_gaps_range():
     now = H0 + 10 * DAY
     cutoff = history_cutoff(now)
     seed(store, hours_back(31 * 24, cutoff), skip=hours_back(24, cutoff - 3 * DAY))
+    add_feature_rows(store)
     assert fill_gaps_range(store, 30, now=now) == ((cutoff - 4 * DAY + HOUR).date(), cutoff.date())
     complete = MemoryStore()
     seed(complete, hours_back(31 * 24, cutoff))
+    add_feature_rows(complete, until=cutoff - 2 * DAY)
+    # Raw data without a feature row is a gap too
+    missing_rows = ((cutoff - 2 * DAY + HOUR).date(), cutoff.date())
+    assert fill_gaps_range(complete, 30, now=now) == missing_rows
+    add_feature_rows(complete)
     assert fill_gaps_range(complete, 30, now=now) is None
 
 
@@ -547,13 +563,9 @@ def test_interrupted_run_feature_row_is_written_by_a_later_run():
     store.crash = False
     assert store.read(WEATHER_FEATURES, H0, H0).empty
 
-    # Within the grace period the missing row may just be unreadable; past it, no
-    # readable log shows it written, so the next run writes it.
-    grace = settings().delay_grace_hours
-    for i in range(2, grace):
-        run_hourly(settings(), store, now=H0 + i * HOUR, collect=live())
-    assert store.read(WEATHER_FEATURES, H0, H0).empty
-    run_hourly(settings(), store, now=H0 + grace * HOUR, collect=live())
+    # The window is complete, so the next run can write the row without waiting: even if
+    # it was only unreadable, the upsert stores the same values.
+    run_hourly(settings(), store, now=H0 + 2 * HOUR, collect=live())
     backfilled = MemoryStore()
     backfill_to(backfilled)
     assert_rows_equal(row_at(store, WEATHER_FEATURES, H0), row_at(backfilled, WEATHER_FEATURES, H0))
@@ -592,3 +604,42 @@ def test_first_run_on_an_empty_store_during_an_outage():
     assert np.isnan(row["temperature_c"])
     assert not row["window_complete"]  # recent never-seen hours may still arrive
     assert len(store.read(INGESTION_LOG)) == 1
+
+
+# --- recovery after an outage -------------------------------------------------------
+
+
+def test_outage_is_recovered_so_the_next_run_can_forecast():
+    from agentweather.training.dataset import prepare, usable
+
+    store = MemoryStore()
+    backfill_to(store, end_hour=H0 - 80 * HOUR)  # nothing collected for the 78 h after
+    calls = []
+
+    def catch_up(s, hour, past_hours):
+        calls.append(past_hours)
+        return collection(hours_back(past_hours + 1, hour), shift=1.0)
+
+    before = len(store.read(RAW_OBSERVATIONS))
+    report = run_hourly(settings(), store, now=H0, collect=live(), catch_up=catch_up)
+    assert calls == [78]
+    assert report.window_missing_hours == 0
+    assert any("recovered 78 of 78 missing hours" in note for note in report.notes)
+    assert len(store.read(RAW_OBSERVATIONS)) == before + 79 * 3  # only absent hours and H0
+    frame = prepare(store.read(WEATHER_FEATURES))
+    # Every hour since the outage began has its row, each with a complete 7-day window
+    assert list(frame.index[usable(frame)][-79:]) == hours_back(79, H0 - HOUR)
+    assert row_at(store, WEATHER_FEATURES, H0 - 60 * HOUR)["window_missing_hours"] == 0
+
+    run_hourly(settings(), store, now=H0 + HOUR, collect=live(), catch_up=catch_up)
+    assert calls == [78]  # no gap left, no extra request
+
+
+def test_failed_recovery_does_not_stop_the_run():
+    store = MemoryStore()
+    seed(store, hours_back(200, H0 - 50 * HOUR))
+    report = run_hourly(
+        settings(), store, now=H0, collect=live(), catch_up=lambda *args: Collection()
+    )
+    assert report.rows_features >= 1
+    assert any("could not recover" in note for note in report.notes)

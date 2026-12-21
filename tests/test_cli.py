@@ -167,3 +167,25 @@ def test_train_reads_the_store_and_writes_artifacts(monkeypatch, tmp_path, capsy
     if metadata["family"] == "machine_learning":
         assert (runs[0] / "temperature_c" / "explanation.json").exists()
     assert (tmp_path / "data" / "models" / "registry.json").exists()
+
+    # A dashboard on another machine only has the store, so results must be in it
+    from agentweather.api.queries import WeatherQueries
+
+    queries = WeatherQueries(LocalStore(tmp_path / "data" / "feature_store"))
+    evaluations = queries.evaluations()
+    assert {"persistence", "ridge"} <= {row["model"] for row in evaluations}
+    assert sum(row["selected"] for row in evaluations) == 1
+    if metadata["family"] == "machine_learning":
+        assert queries.explanations()[0]["target"] == "temperature_c"
+
+
+def test_agent_run_exit_code_reports_missing_metrics(monkeypatch, capsys):
+    from agentweather.agents import graph
+
+    _memory_store(monkeypatch)
+    state = {"run_id": "r", "forecasts": [1], "alerts": [], "drift_detected": False}
+    for failed, code in (({}, 0), ({"aqi": "the model cannot be loaded"}, 1)):
+        result = {**state, "failed_metrics": failed, "monitoring_notes": [f"{m}" for m in failed]}
+        monkeypatch.setattr(graph, "run_weather_graph", lambda s, store, r=result, **kw: r)
+        assert cli.cmd_agents(_settings()) == code
+    assert "monitoring note: aqi" in capsys.readouterr().out

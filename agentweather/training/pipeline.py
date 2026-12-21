@@ -7,6 +7,8 @@ For each target:
 3. Select the model with the best validation score on the target's primary metric
    (RMSE, Brier score or angular MAE). Baselines compete too: if nothing beats
    persistence on validation, persistence is selected and the report says so.
+   Each learned family is first blended with the current value for the early hours
+   (models/blend.py). A fold is scored with a blend chosen on the other folds only.
 4. Walk-forward test: every family's tuned configuration is refit before each test
    fold on all data up to it and scored on that fold. The test period is never used
    for any choice; it only reports how the choices generalise.
@@ -27,10 +29,17 @@ from agentweather.training.dataset import (
     validation_folds,
     walk_forward_folds,
 )
-from agentweather.training.evaluate import Evaluation, walk_forward
-from agentweather.training.metrics import primary
+from agentweather.training.evaluate import (
+    Evaluation,
+    FoldForecast,
+    fold_forecasts,
+    summarize,
+    walk_forward,
+)
+from agentweather.training.metrics import primary, score
 from agentweather.training.models.base import Forecaster, NotApplicable
 from agentweather.training.models.baselines import Climatology, Persistence, SeasonalPersistence
+from agentweather.training.models.blend import SETTINGS, HorizonBlend, blend
 from agentweather.training.targets import BY_NAME, TARGETS, Target
 
 log = logging.getLogger(__name__)
@@ -109,15 +118,63 @@ def _candidates(
 BASELINES = ("persistence", "seasonal_persistence", "climatology")
 
 
-def relative(per_fold: list[Evaluation], reference: list[Evaluation], metric: str) -> float:
+def relative(
+    per_fold: list[Evaluation], reference: list[Evaluation], metric: str, pooled: bool = False
+) -> float:
     """Mean over folds of error / reference error: scale-free, so a high-error season
-    (winter smog for AQI) does not decide alone. Below 1: better than the reference."""
-    ratios = [
-        f.overall[metric] / r.overall[metric]
-        for f, r in zip(per_fold, reference, strict=True)
-        if r.overall[metric] > 0 and not np.isnan(f.overall[metric])
+    (winter smog for AQI) does not decide alone. Below 1: better than the reference.
+
+    `pooled` divides the folds' total errors instead. Rain amount needs it: in a dry
+    fold the reference error is near zero, so its ratio would outweigh every wet fold."""
+    return _ratio(
+        [f.overall[metric] for f in per_fold], [r.overall[metric] for r in reference], pooled
+    )
+
+
+def _ratio(errors: list[float], reference: list[float], pooled: bool) -> float:
+    pairs = [
+        (f, r) for f, r in zip(errors, reference, strict=True) if r > 0 and not np.isnan(f)
     ]
-    return float(np.mean(ratios)) if ratios else float("nan")
+    if not pairs:
+        return float("nan")
+    if pooled:
+        return float(sum(f for f, _ in pairs) / sum(r for _, r in pairs))
+    return float(np.mean([f / r for f, r in pairs]))
+
+
+def learn_blend(
+    target: Target, model: list[FoldForecast], now: list[FoldForecast]
+) -> tuple[tuple[float, float], list[FoldForecast]]:
+    """((weight, decay), the folds' blended forecasts). The weight and decay come from all
+    folds; each returned fold uses the ones chosen without it, so its score stays honest.
+    One fold alone cannot do both, so the model is then left as it is."""
+    if len(model) < 2:
+        return SETTINGS[0], model
+    metric = primary(target)
+    reference = [score(target, n.labels, n.pred)[metric] for n in now]
+    errors = [
+        [
+            score(target, m.labels, blend(m.pred, n.pred, *setting, target))[metric]
+            for m, n in zip(model, now, strict=True)
+        ]
+        for setting in SETTINGS
+    ]
+
+    def best(folds: list[int]) -> tuple[float, float]:
+        ratios = [
+            _ratio([row[i] for i in folds], [reference[i] for i in folds], target.mostly_zero)
+            for row in errors
+        ]
+        return SETTINGS[int(np.nanargmin(ratios))] if np.isfinite(ratios).any() else SETTINGS[0]
+
+    every = list(range(len(model)))
+    blended = [
+        FoldForecast(
+            m.name, blend(m.pred, n.pred, *best([j for j in every if j != i]), target), m.labels
+        )
+        for i, (m, n) in enumerate(zip(model, now, strict=True))
+    ]
+    return best(every), blended
 
 
 def readiness(
@@ -154,9 +211,8 @@ def train_target(
     families = _candidates(target, config, notes)
 
     # 1. Rolling-origin validation for every configuration of every family
-    reference = walk_forward(
-        Persistence(), frame, target, val_folds, data_start, config.eval_step_h
-    )[1]
+    now = fold_forecasts(Persistence(), frame, target, val_folds, data_start, config.eval_step_h)
+    reference = summarize("persistence", target, now)[1]
     validation: dict[str, Evaluation] = {}
     val_folds_scores: dict[str, list[Evaluation]] = {}
     val_relative: dict[str, float] = {}
@@ -166,7 +222,7 @@ def train_target(
         best = None
         for template in grid:
             try:
-                pooled, per_fold = walk_forward(
+                forecasts = fold_forecasts(
                     template, frame, target, val_folds, data_start, config.eval_step_h
                 )
             except NotApplicable:
@@ -174,15 +230,23 @@ def train_target(
             except ValueError as exc:
                 notes.append(f"{family}: skipped ({exc})")
                 continue
-            rel = relative(per_fold, reference, metric)
+            pooled, per_fold = summarize(family, target, forecasts)
+            rel = relative(per_fold, reference, metric, pooled=target.mostly_zero)
             if not np.isnan(rel) and (best is None or rel < best[0]):
-                best = (rel, template, pooled, per_fold)
+                best = (rel, template, pooled, per_fold, forecasts)
         if best is None:
             continue
-        val_relative[family], tuned[family] = best[0], best[1]
-        validation[family], val_folds_scores[family] = best[2], best[3]
-        params[family] = _describe(best[1])
-        log.info("%s %s: validation relative %s=%.4f", target.name, family, metric, best[0])
+        rel, template, pooled, per_fold, forecasts = best
+        params[family] = _describe(template)
+        if family not in BASELINES:
+            (weight, decay_h), forecasts = learn_blend(target, forecasts, now)
+            pooled, per_fold = summarize(family, target, forecasts)
+            rel = relative(per_fold, reference, metric, pooled=target.mostly_zero)
+            template = HorizonBlend(template, weight, decay_h)
+            params[family] |= {"now_weight": weight, "now_decay_h": decay_h}
+        val_relative[family], tuned[family] = rel, template
+        validation[family], val_folds_scores[family] = pooled, per_fold
+        log.info("%s %s: validation relative %s=%.4f", target.name, family, metric, rel)
     if not validation:
         raise ValueError(f"no model could be trained for {target.name}")
     selected = min(val_relative, key=val_relative.get)

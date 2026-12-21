@@ -43,6 +43,8 @@ def test_forecast_filters_to_latest_per_metric_and_time(api):
                     "target_ts": target,
                     "horizon": 1,
                     "value": value,
+                    "confidence": "high",
+                    "typical_error": 1.5,
                     "forecast_at": forecast_at,
                     "model": "ridge",
                     "model_version": "1",
@@ -188,6 +190,10 @@ def test_agent_activity_endpoints_expose_safe_fields_and_filters(api):
                     "latency_ms": 10.0,
                     "status": "ok",
                     "model": "fallback",
+                    "prompt_tokens": 900,
+                    "completion_tokens": 100,
+                    "requests_left": 99,
+                    "tokens_left": 7000,
                 },
                 {
                     "call_id": "call-2",
@@ -198,6 +204,10 @@ def test_agent_activity_endpoints_expose_safe_fields_and_filters(api):
                     "latency_ms": 20.0,
                     "status": "error",
                     "model": "primary",
+                    "prompt_tokens": 900,
+                    "completion_tokens": 100,
+                    "requests_left": 99,
+                    "tokens_left": 7000,
                 },
             ]
         ),
@@ -223,6 +233,7 @@ def test_agent_activity_endpoints_expose_safe_fields_and_filters(api):
 
     assert len(calls) == 1
     assert calls[0]["call_id"] == "call-2"
+    assert calls[0]["prompt_tokens"] == 900 and calls[0]["requests_left"] == 99
     assert "prompt" not in calls[0] and "response" not in calls[0]
     assert failures[0]["fallback_used"] is True
     assert "message" not in failures[0]
@@ -238,3 +249,96 @@ def test_api_accepts_timezone_aware_datetime_parameter(api):
         },
     )
     assert response.status_code == 200
+
+
+def test_active_alerts_exclude_hazards_that_are_over(api, tmp_path):
+    from tests.test_agents import _agents
+
+    client, store = api
+    now = pd.Timestamp.now(tz="UTC").floor("h").tz_localize(None)
+    hour = pd.Timedelta(1, unit="h")
+    _agents(tmp_path, store, overrides={"aqi": 180.0, "uv_index": 9.0})(now - 2 * hour)
+    _agents(tmp_path, store, overrides={"aqi": 180.0})(now - hour)
+
+    assert len(client.get("/api/v1/alerts").json()) == 6
+    active = client.get("/api/v1/alerts?active=true").json()
+    assert {row["rule_id"] for row in active} == {"aqi_unhealthy"}
+    assert len(client.get("/api/v1/alerts?active=true&audience=public").json()) == 1
+
+    latest = client.get("/api/v1/forecasts?latest=true&limit=1000").json()
+    assert len({row["run_id"] for row in latest}) == 1
+    assert len(latest) == 8 * 24
+
+
+def test_active_alerts_are_empty_when_the_agents_stopped(api, tmp_path):
+    from tests.test_agents import _agents
+
+    client, store = api
+    _agents(tmp_path, store, overrides={"aqi": 180.0})("2026-01-01 07:00")
+    assert len(client.get("/api/v1/alerts").json()) == 3
+    assert client.get("/api/v1/alerts?active=true").json() == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "forecasts?metric=temprature_c",
+        "alerts?audience=everyone",
+        "alerts?level=extreme",
+        "agents/calls?agent=unknown",
+        "agents/calls?status=failed",
+        "agents/failures?agent=unknown",
+        "observations?limit=8785",
+    ],
+)
+def test_unknown_filter_values_are_errors_not_empty_results(api, path):
+    client, _ = api
+    assert client.get(f"/api/v1/{path}").status_code == 422
+
+
+def test_observations_are_the_newest_hours_in_order(api):
+    from agentweather.feature_store.schemas import WEATHER_FEATURES
+    from tests.training_fakes import synthetic_features
+
+    client, store = api
+    features = synthetic_features(days=3)
+    store.insert(WEATHER_FEATURES, features)
+    first, last = features["ts"].min(), features["ts"].max()
+    rows = client.get(
+        "/api/v1/observations",
+        params={"start": first.isoformat(), "end": last.isoformat(), "limit": 24},
+    ).json()
+    assert len(rows) == 24
+    assert pd.Timestamp(rows[-1]["ts"]) == last
+    assert rows == sorted(rows, key=lambda row: row["ts"])
+    expected = features.set_index("ts")["temperature_c"][last]
+    assert rows[-1]["temperature_c"] == pytest.approx(expected)
+    assert client.get("/api/v1/observations").json() == []  # nothing in the last 168 h
+
+
+def test_quality_reports_input_checks_and_the_station_comparison():
+    from agentweather.api.queries import WeatherQueries
+    from agentweather.feature_store.schemas import RAW_OBSERVATIONS, WEATHER_FEATURES
+    from tests.training_fakes import synthetic_features
+
+    store = MemoryStore()
+    features = synthetic_features(days=3)
+    store.insert(WEATHER_FEATURES, features)
+    now = features["ts"].max()
+    raw = pd.DataFrame(
+        {c: float("nan") for c in RAW_OBSERVATIONS.column_names}, index=range(1)
+    )
+    raw["ts"], raw["source"], raw["run_id"], raw["ingested_at"] = now, "aqicn", "r", now
+    raw["aqi_aqicn"] = features["aqi"].iloc[-1] - 10
+    store.insert(RAW_OBSERVATIONS, raw)
+    quality = WeatherQueries(store).quality(now)
+    assert quality["hours_checked"] == 24 and not quality["stale"]
+    assert quality["station"]["hours_compared"] == 1
+    assert quality["station"]["mean_difference"] == pytest.approx(10)
+
+
+def test_quality_without_data_is_unhealthy_not_an_error(api):
+    client, _ = api
+    body = client.get("/api/v1/monitoring/quality").json()
+    assert body["healthy"] is False and body["stale"] is True
+    assert body["station"]["hours_compared"] == 0
