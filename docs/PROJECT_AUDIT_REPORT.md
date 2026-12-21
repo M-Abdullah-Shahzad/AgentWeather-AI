@@ -167,12 +167,12 @@ In all, 39 issues were found: 33 are fixed and 6 are open.
 | Docker | Images build; Compose files valid; runs as non-root with no `.env` inside; smoke test passes |
 | Compose stack | API: all 12 endpoints return 200, wrong filters return 422. Dashboard: 7 pages, light, dark and phone, no errors |
 | Dependency audit | **Fails** on C1 only, across all 227 pinned packages |
-| CI on PR #16 | See [RELEASE_READINESS.md](RELEASE_READINESS.md) |
+| CI on PR #16 (`43a70d5`) | `lint-test` pass (368 passed, 2 skipped, 94%); `docker` pass (357 passed in the image); `dependency-audit` **fails** on C1 only |
 
 **Note on Torch.** Since 17 December this computer lacks the Microsoft Visual C++ runtime, so Torch
-cannot load here. The local runs above treat Torch as absent, as the Docker image does; only the LSTM
-test is skipped. CI installs Torch and runs it. The models in service were trained on 16 December,
-when Torch still loaded.
+cannot load here. The local runs above treat Torch as absent, as the Docker image and CI do; only the
+LSTM test is skipped. It last ran on 16 December, when Torch still loaded here: 366 passed, 1 skipped.
+The training run that day included the LSTM. CI on PR #16 gives the same 368 passed, 2 skipped.
 
 ---
 
