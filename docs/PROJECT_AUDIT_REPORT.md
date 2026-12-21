@@ -1,8 +1,10 @@
 # AgentWeather AI: project audit report
 
-**First audit:** 15 December 2026. **Updated:** 21 December 2026, after the completion phase.
+**First audit:** 15 December 2026. **Updated:** 21 December 2026, after the completion phase and
+the follow-up fixes.
 **Covers:** the release of 21 December 2026 (PR #16, promoted from `dev` through `staging` to
-`main`) and the production Hopsworks project.
+`main`), the production Hopsworks project, and the fixes on branch `fix/remaining-issues`, which
+wait for a merge (see section 7).
 **Method:** the full test suite, lint, the dependency audit, Docker builds and container tests,
 live runs against every provider, a replay of two years of forecasts, and GitHub settings.
 
@@ -22,11 +24,12 @@ version. The owner approved the release with it open.
   Streamlit account.
 - **Production:** Hopsworks holds the full history from January 2024, all logs and the 8 models in
   service. The code is on `main`, where GitHub runs the hourly and daily workflows.
-- **Issues:** of the 28 open on 15 December, **23 are fixed** and 5 remain. Three new issues were
-  found. **8 are open:** 1 Critical, 0 High, 3 Medium, 4 Low. The 10 issues fixed locally before the
-  audit are now committed.
-- **Tests:** 368 passed, 0 failed, 2 skipped, 94% coverage. Lint is clean. In Docker: 357 passed,
-  13 skipped (files and packages the image leaves out on purpose).
+- **Issues:** 41 found, **37 closed, 4 open:** 1 Critical, 0 High, 2 Medium, 1 Low. Four of the
+  closed issues (M1, L6, L13, L14) are fixed on branch `fix/remaining-issues`, which cannot be
+  merged while the dependency audit fails on C1.
+- **Tests:** 382 passed, 0 failed, 2 skipped, 94% coverage. Lint is clean. The release on `main`
+  had 368 passed; in Docker 357 passed, 13 skipped (files and packages the image leaves out).
+- **Training on GitHub works.** A full run on `main` took 31 minutes against a 300-minute limit.
 - **Alerts now work on unseen data.** Rain is announced 68% of the time (it was 6%), unhealthy air
   93%, extreme heat 88%.
 - **Drift detection now sees large shifts.** A thermometer 8 °C too high is caught in 94% of weeks,
@@ -51,7 +54,7 @@ complete items gives 89%.
 | 3 | Documented imputation | Complete | Tests; report section 2 |
 | 4 | Time and derived features | Complete | Tests |
 | 5 | Features and raw data in Hopsworks | Complete | Production loaded 21 Dec: 77,167 raw rows, 26,052 feature hours, 25,832 label rows; read back without duplicates |
-| 6 | Run hourly | Partial | On `main` since 21 Dec; complete once the scheduled runs are seen succeeding |
+| 6 | Run hourly | Partial | On `main` since 21 Dec; a run started by hand succeeded. Complete once the scheduled runs are seen succeeding |
 | 7 | Backfill with the same pipeline | Complete | 1 Jan 2024 to today. After a 5-day outage, 124 of 124 hours were recovered on 21 Dec |
 | 8 | Targets 24 hours ahead | Complete | 25,807 label rows |
 | 9 | Newest 24 hours used for forecasting only | Complete | Tests |
@@ -61,10 +64,10 @@ complete items gives 89%.
 | 13 | Compare with the value 24 hours ago | Complete | Every model, every output |
 | 14 | RMSE, MAE, R² | Complete | Brier score and angle error where those suit better |
 | 15 | Model Registry with a promotion gate | Complete | Local, and live on Hopsworks on 21 Dec |
-| 16 | Train daily and on drift | Partial | On `main` since 21 Dec. A full run takes about 45 minutes here against a 300-minute limit; first runner result pending |
+| 16 | Train daily and on drift | Partial | Full run on GitHub on 21 Dec, started by hand: 31 minutes of training against a 300-minute limit, all families including the LSTM. The daily schedule and a drift request are not yet seen live |
 | 17 | Four agents in one graph with shared state | Complete | Live runs |
 | 18 | Forecast Agent | Complete | 192 forecasts per run, each with confidence and typical error |
-| 19 | Alert Agent for all six metrics | Complete | Measured on unseen data; heavy rain is weak (M13) |
+| 19 | Alert Agent for all six metrics | Complete | Measured on unseen data; heavy rain is weak (M13). Every rule is tested through the agents |
 | 20 | Weather Report Agent | Complete | Live reports written by Groq |
 | 21 | Drift Agent detects, alerts the team, retrains | Partial | Detection measured. The GitHub issue and retraining request are tested with a stand-in, not live |
 | 22 | LLM fallbacks | Complete | Backup model, then template |
@@ -112,25 +115,23 @@ succeed; M11 needs the public dashboard and the closing of C1.
 | | Critical | High | Medium | Low | Total |
 |---|---|---|---|---|---|
 | Open on 15 December | 1 | 3 | 12 | 12 | 28 |
-| Fixed since | 0 | 3 | 10 | 10 | **23** |
+| Closed since | 0 | 3 | 11 | 11 | **25** |
 | New | 0 | 0 | 1 | 2 | 3 |
-| **Open now** | **1** | **0** | **3** | **4** | **8** |
+| New and closed | 0 | 0 | 0 | 2 | 2 |
+| **Open now** | **1** | **0** | **2** | **1** | **4** |
 | Fixed before the audit (F1–F10), now committed | 1 | 3 | 4 | 2 | 10 |
 
-In all, 41 issues were found: 33 are fixed and 8 are open.
+In all, 41 issues were found: 37 are closed and 4 are open. M1, L6, L13 and L14 are closed on
+branch `fix/remaining-issues`; they reach `main` with its merge.
 
 ### Open
 
 | ID | Severity | Issue | Why it is open |
 |---|---|---|---|
 | C1 | Critical | `fsspec 2025.10.0` has `PYSEC-2026-4217`. Every Hopsworks release up to 5.3.1 (17 December) and its `main` branch require `fsspec<2025.12.0`; the fix is 2026.6.0 | **Blocked** upstream. The audit stays blocking; nothing is suppressed |
-| M1 | Medium | One hour ahead, two outputs are still worse than assuming no change: humidity 7.2 against 5.6, air quality 11.7 against 10.5 | **Partly fixed.** The blend took temperature, rain and wind past "no change". Humidity keeps a model from before the blend, because the new one scored 0.387 against 0.385. A refit replaces it after 30 days, by 14 January |
-| M6 | Medium | The old `GH_DISPATCH_TOKEN` has full `repo` access and expires on 13 January 2027 | The code no longer uses it: workflows use their own short-lived token. **Owner action:** delete the secret and revoke the token |
-| M13 | Medium | Heavy rain (> 10 mm/h) is announced in 6% of cases | **Limitation** of the data: models see that it will rain, not how hard. The general rain alert was active before 78% of heavy rain. Split from H1 |
-| L6 | Low | The cold (< −10 °C) and strong-wind (> 17 m/s) alerts have never been tested on real events | **Limitation:** neither has happened since 2024 |
-| L11 | Low | AQI is calculated from single hours and capped at 500 | **Limitation**, documented in the report |
-| L13 | Low | A temporary Hopsworks storage error ends an agent run, because writes are not retried | Seen once on 21 Dec; the repeated run worked. The next hourly run also repeats the work |
-| L14 | Low | An empty `HOPSWORKS_HOST`, which GitHub Actions and Docker Compose pass for an unset variable, stops every Hopsworks login | Found in the first run on `main`. **Worked around** by setting the repository variable; the code fix waits on branch `fix/hopsworks-empty-host` for the next merge |
+| M6 | Medium | The old `GH_DISPATCH_TOKEN` has full `repo` access and expires on 13 January 2027 | No branch reads the secret: workflows pass their own short-lived token under that name. **Owner action:** delete the repository secret and revoke the token |
+| M13 | Medium | Heavy rain (> 10 mm/h) is announced in 6% of cases | **Limitation**, now measured against a weather-service model too. Combining our rain chance and amount reaches 6–11% recall. Open-Meteo's numerical forecasts, issued a day ahead, catch 45% of heavy rain at a 4 mm/h trigger, but only 26% of those warnings come true, and no rule kept 50% precision on both years (36 and 83 events). The general rain alert was active before 78% of heavy rain |
+| L11 | Low | AQI is calculated from single hours and capped at 500 | **Owner decision.** About 10% of hours sit at the cap. Lifting it, or using 24-hour averages, changes the stored history: a new Feature Store version, a full production reload and new air-quality models |
 
 ### Fixed since 15 December
 
@@ -159,6 +160,10 @@ In all, 41 issues were found: 33 are fixed and 8 are open.
 | L9 | CPU Torch build not audited | `requirements.txt` audits the same Torch version from PyPI | Audit output |
 | L10 | OpenWeather UV call always empty | Off by default (paid plan); Open-Meteo supplies UV | Live ingest |
 | L12 | History page bypassed the API | Reads `/api/v1/observations` | Tests |
+| M1 | One hour ahead, humidity and air quality were worse than assuming no change | Each hour ahead gets its own share of the current value (method 3). A champion trained by an older method is replaced by the same model trained the current way, unless that is more than 5% worse | Unseen year ([blend.md](evaluation/blend.md)), 1 hour ahead: humidity 4.31 against 5.03 for no change (the model in service: 6.95); air quality 20.6 against 22.4. In production after the merge and the next training run. Branch `fix/remaining-issues` |
+| L6 | Cold and strong-wind alerts never tested | Every rule is now tested through the agents, just past and just short of its trigger. Real events cannot occur in Lahore: since 1940 the coldest night was −1.1 °C and the strongest hourly wind 12.4 m/s (Open-Meteo archive) | Tests. Branch `fix/remaining-issues` |
+| L13 | A temporary Hopsworks storage error ended an agent run | Writes are retried twice with a pause, as reads already were; rows are upserted, so a retry cannot duplicate them. The final error names only the error type | Tests. Branch `fix/remaining-issues` |
+| L14 | An empty `HOPSWORKS_HOST` stopped every Hopsworks login | The host is always passed, defaulting to Hopsworks' serverless host | Test; worked around on `main` with a repository variable. Branch `fix/remaining-issues` |
 
 ---
 
@@ -167,13 +172,14 @@ In all, 41 issues were found: 33 are fixed and 8 are open.
 | Check | Result |
 |---|---|
 | Lint (`ruff check .`) | **Pass** |
-| Tests on this computer | **368 passed, 0 failed, 2 skipped**; 94% coverage (4,363 statements) |
+| Tests on this computer | **382 passed, 0 failed, 2 skipped**; 94% coverage (4,392 statements), on `fix/remaining-issues` |
 | Skipped | The LSTM test (see the note below) and the live Hopsworks test, which was run separately |
 | Tests in the Docker image | **357 passed, 13 skipped**: workflow files, Torch and Hopsworks credentials are not in the image by design |
 | Docker | Images build; Compose files valid; runs as non-root with no `.env` inside; smoke test passes |
 | Compose stack | API: all 12 endpoints return 200, wrong filters return 422. Dashboard: 7 pages, light, dark and phone, no errors |
 | Dependency audit | **Fails** on C1 only, across all 227 pinned packages |
 | CI on PR #16 (`43a70d5`) | `lint-test` pass (368 passed, 2 skipped, 94%); `docker` pass (357 passed in the image); `dependency-audit` **fails** on C1 only |
+| CI on later PRs (#19–#22) | `lint-test` and `docker` pass; `dependency-audit` fails on C1 only |
 
 **Note on Torch.** Since 17 December this computer lacks the Microsoft Visual C++ runtime, so Torch
 cannot load here. The local runs above treat Torch as absent, as the Docker image and CI do; only the
@@ -232,7 +238,8 @@ before.
 | Hopsworks, test tables | Verified, 21 Dec | Model registered, a worse one refused, then downloaded and loaded; backfill; two ingests (new rows readable in 2 s) and two agent runs, the second repeating no alert; no duplicates on read-back; everything deleted afterwards |
 | Hopsworks, production | Verified, 21 Dec | History, logs and 8 models loaded and read back. Ingest and an agent run that loaded every model from the registry and stored 192 forecasts (L13 seen once) |
 | API and dashboard | Verified | Compose stack, 21 Dec |
-| GitHub workflows, dispatch and issue | Pending | On `main` since 21 Dec; see Actions |
+| GitHub workflows | Verified, started by hand, 21 Dec | Feature pipeline: ingest and agent run, 192 forecasts (the first attempt hit L14). Training pipeline: 31 minutes of training, 34 in all; 4 champions replaced, 4 kept. Scheduled runs not yet seen |
+| Drift dispatch and GitHub issue | Unverified | Tested with a stand-in |
 
 ---
 
@@ -245,28 +252,32 @@ before.
 | Workflows | Actions pinned to commits. CI is read-only. The two pipeline workflows also get `actions: write` and `issues: write`, for the drift agent; their token is passed only to the agent step |
 | Containers | Non-root, no extra privileges, only the settings each service uses |
 | API | No login; listens on this computer only |
-| GitHub token | Not used by the code any more; M6 |
+| GitHub token | Not read by any branch; the secret still exists (M6) |
 
 ---
 
 ## 7. What remains
 
-1. **C1.** Blocked upstream. The owner approved this release with it open. The audit is required
-   again, so later merges wait for the fix or another approved exception.
+1. **C1.** Blocked upstream: Hopsworks 5.3.1 and its `main` branch still require
+   `fsspec<2025.12.0`, checked on 21 December; no upstream issue exists yet. The owner approved
+   the release with it open. The audit is required again, so later merges, including
+   `fix/remaining-issues` and the Dependabot updates, wait for the fix or another approved
+   exception.
 2. **Public dashboard:** deploy with the owner's Streamlit account.
 3. **Scheduled runs:** confirm the hourly and daily workflows succeed on `main`.
-4. **Owner actions:** delete `GH_DISPATCH_TOKEN` and revoke the token (M6); install the Visual C++
-   runtime on this computer to train the LSTM locally again.
+4. **Owner actions:** delete the `GH_DISPATCH_TOKEN` secret and revoke the token (M6); decide on
+   the AQI scale (L11); install the Visual C++ runtime on this computer to train the LSTM locally
+   again.
 
 ---
 
 ## Verdict
 
 AgentWeather is **94% complete against the assignment and 91% by milestone**, and released. Of 41
-issues found, **33 are fixed** and **8 remain**: one Critical issue blocked outside the project and
-released under the owner's exception, three Medium (one partly fixed, one owner action, one
-limitation of the data) and four Low. Alerts and drift detection, the two High-severity gaps, now
-work and are measured on unseen data.
+issues found, **37 are closed** and **4 remain**: one Critical issue blocked outside the project and
+released under the owner's exception, two Medium (an owner action, and heavy rain, which neither
+these models nor a weather-service model forecast reliably here) and one Low that needs the
+owner's decision. Four of the closed issues reach `main` with the next merge.
 
 The remaining requirement is the public dashboard. C1 closes when Hopsworks allows a patched
 `fsspec`, or when the owner approves a tested replacement for the Hopsworks client.

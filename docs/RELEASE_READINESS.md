@@ -19,9 +19,16 @@ Hopsworks can fix it; the owner approved the release with it. The full audit is 
 | 8 | `lint-test` and `docker` pass on PR #16 | **Done** |
 | 9 | Merged into `dev`, promoted to `staging` and `main` | **Done**, 21 December, with the owner's approval |
 | 10 | Production Feature Store and Model Registry loaded | **Done**, 21 December |
-| 11 | Both workflows run from `main` | Started on 21 December; results in Actions |
+| 11 | Both workflows run from `main` | **Done** when started by hand, 21 December: ingest and agents; training in 31 minutes. Scheduled runs not yet seen |
 | 12 | Dashboard deployed and its URL published | Owner: needs a Streamlit Community Cloud account ([guide](DEPLOYMENT.md#4-dashboard-on-streamlit-community-cloud)) |
-| 13 | Old `GH_DISPATCH_TOKEN` deleted and revoked | Owner action; the code no longer uses it |
+| 13 | Old `GH_DISPATCH_TOKEN` deleted and revoked | Owner action; no branch reads the secret |
+
+## After the release
+
+Branch `fix/remaining-issues` closes four more issues: the blend gets a share for each hour ahead
+(M1), every alert rule is tested through the agents (L6), Hopsworks writes are retried (L13), and
+the Hopsworks host is always passed (L14). Tests: 382 passed, 2 skipped. It is not merged: the
+required dependency audit fails on `fsspec`, as on every pull request since the release.
 
 ## Verified live (15 to 21 December 2026)
 
