@@ -24,6 +24,10 @@ log = logging.getLogger(__name__)
 # score, so the deployed parameters never fall far behind the data.
 MAX_CHAMPION_AGE = timedelta(days=30)
 
+# A champion trained by an older method (artifacts.METHOD) is replaced by the same model
+# trained the current way, unless that scores worse by more than this share.
+METHOD_CHANGE_TOLERANCE = 0.05
+
 # Yearly mean or spread moving by more than this share of the spread: history was revised
 REVISED_HISTORY_SHIFT = 0.05
 
@@ -95,6 +99,12 @@ def decide(
         return True, None, "champion has no comparable score"
     if candidate_score < score:
         return True, score, "validation score improved"
+    if (
+        incumbent.model == candidate_model
+        and not incumbent.same_method
+        and candidate_score <= score * (1 + METHOD_CHANGE_TOLERANCE)
+    ):
+        return True, score, "the same model, trained by the current method"
     age = (now or datetime.now(UTC)) - incumbent.trained_at if incumbent.trained_at else None
     if incumbent.model == candidate_model and age is not None and age > MAX_CHAMPION_AGE:
         return True, score, f"refit of a champion older than {MAX_CHAMPION_AGE.days} days"

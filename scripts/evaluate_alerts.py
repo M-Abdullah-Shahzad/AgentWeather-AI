@@ -31,7 +31,7 @@ from agentweather.feature_store.schemas import WEATHER_FEATURES  # noqa: E402
 from agentweather.training.dataset import HOUR, Period, label_grid, prepare  # noqa: E402
 from agentweather.training.inference import load_champion  # noqa: E402
 from agentweather.training.models.baselines import Persistence  # noqa: E402
-from agentweather.training.models.blend import HorizonBlend, blend  # noqa: E402
+from agentweather.training.models.blend import PLAIN, HorizonBlend, blend  # noqa: E402
 from agentweather.training.targets import BY_NAME  # noqa: E402
 
 PERIOD = pd.Timedelta(30, unit="D")
@@ -68,9 +68,9 @@ def replay(frame: pd.DataFrame, name: str, root: str, periods: list[Period], cac
     every third hour."""
     target = BY_NAME[name]
     champion, entry = load_champion(root, name)
-    weight, decay_h, model = 0.0, 1.0, champion
+    shares, model = PLAIN, champion
     if isinstance(champion, HorizonBlend):
-        weight, decay_h, model = champion.weight, champion.decay_h, champion.base
+        shares, model = champion.now_shares(), champion.base
     about = json.dumps(
         [entry["model"], model.params(), str(periods[0].start), str(periods[-1].end)], default=str
     )
@@ -92,7 +92,7 @@ def replay(frame: pd.DataFrame, name: str, root: str, periods: list[Period], cac
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
             np.savez(path, **saved)
-    forecast = blend(saved["model"], saved["now"], weight, decay_h, target)[:, :, 0]
+    forecast = blend(saved["model"], saved["now"], shares, target)[:, :, 0]
     actual = saved["actual"][:, :, 0]
     known = ~np.isnan(actual).any(axis=1) & ~np.isnan(forecast).any(axis=1)
     origins = pd.DatetimeIndex(saved["origin"], tz="UTC")

@@ -40,7 +40,8 @@ LIBRARIES = ("numpy", "pandas", "scikit-learn", "statsmodels", "torch", "joblib"
 COMPLETE_YEAR_HOURS = 8500
 # How forecasts are built; raise it when scores of older champions stop being comparable.
 # 2: learned models are blended with the current value (models/blend.py)
-METHOD = 2
+# 3: the blend has its own share of the current value for each hour ahead
+METHOD = 3
 
 
 def feature_contract() -> dict[str, Any]:

@@ -303,6 +303,16 @@ def test_score_of_a_champion_built_another_way_is_not_replaced_by_the_new_way():
     assert promoted and score == 0.80
 
 
+def test_the_same_model_trained_by_the_current_method_replaces_an_older_one():
+    old = Incumbent("gbm", 0.385, NOW - timedelta(days=6), same_method=False)
+    promoted, score, reason = decide(old, "gbm", 0.387, {"gbm": 0.387}, NOW)
+    assert promoted and score == 0.385 and "current method" in reason
+    # ...but not when it is clearly worse, nor when the champion was trained this way
+    assert not decide(old, "gbm", 0.385 * 1.06, None, NOW)[0]
+    same = Incumbent("gbm", 0.385, NOW - timedelta(days=6))
+    assert not decide(same, "gbm", 0.387, None, NOW)[0]
+
+
 def _registered(tmp_path, model):
     run = tmp_path / "run"
     (run / "aqi").mkdir(parents=True)
