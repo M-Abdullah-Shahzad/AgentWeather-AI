@@ -35,6 +35,10 @@ class StoreReadError(RuntimeError):
     """The Feature Store could not be read. Runs abort instead of guessing."""
 
 
+class StoreWriteError(RuntimeError):
+    """A write to the Feature Store failed on every attempt."""
+
+
 class FeatureStore(Protocol):
     def insert(self, spec: FeatureGroupSpec, df: pd.DataFrame) -> int: ...
 
@@ -139,11 +143,13 @@ class HopsworksStore:
         suffix: str = "",
         *,
         read_attempts: int = 3,
+        write_attempts: int = 3,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.settings = settings
         self.suffix = suffix
         self.read_attempts = read_attempts
+        self.write_attempts = write_attempts
         self._sleep = sleep
         self._fs: Any = None
         self._project: Any = None
@@ -187,13 +193,31 @@ class HopsworksStore:
         return fg
 
     def insert(self, spec: FeatureGroupSpec, df: pd.DataFrame, wait: bool = False) -> int:
+        """Upsert `df`. Hopsworks storage sometimes fails for a moment ("Generic
+        HdfsObjectStore error"); a failed write is retried, which is safe because rows are
+        upserted on the primary key. After the last attempt StoreWriteError is raised."""
         df = validate(df, spec)
         if df.empty:
             return 0
-        fg = self._get_or_create(spec)
-        fg.insert(df, write_options={"wait_for_job": wait})
-        self._groups[self._spec(spec).name] = fg  # saved now
-        return len(df)
+        name = self._spec(spec).name
+        last_error: Exception | None = None
+        for attempt in range(self.write_attempts):
+            try:
+                fg = self._get_or_create(spec)  # again: a failed first write may have saved it
+                fg.insert(df, write_options={"wait_for_job": wait})
+            except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
+                last_error = exc
+                self._groups.pop(name, None)
+                log.warning("write %s failed (attempt %d): %s", name, attempt + 1, exc)
+                if attempt + 1 < self.write_attempts:
+                    self._sleep(2.0 * 2**attempt)
+                continue
+            self._groups[name] = fg  # saved now
+            return len(df)
+        raise StoreWriteError(
+            f"writing {name} failed after {self.write_attempts} attempts: "
+            f"{type(last_error).__name__}"
+        )
 
     def read(self, spec, start=None, end=None) -> pd.DataFrame:
         """Rows with event time in [start, end]. A missing group reads as empty; a

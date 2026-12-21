@@ -14,7 +14,7 @@ from agentweather.feature_store.schemas import (
     WEATHER_FV,
     WEATHER_TARGETS,
 )
-from agentweather.feature_store.store import HopsworksStore, StoreReadError
+from agentweather.feature_store.store import HopsworksStore, StoreReadError, StoreWriteError
 from agentweather.features.schema import TS
 from agentweather.pipelines import core
 from tests.pipeline_fakes import H0, collection
@@ -63,9 +63,11 @@ class FakeFG:
     def __init__(self, name, data=None):
         self.name, self.data = name, data
         self.inserts, self.filters, self.deleted = [], [], False
-        self.reads, self.read_errors = 0, []
+        self.reads, self.read_errors, self.write_errors = 0, [], []
 
     def insert(self, df, write_options):
+        if self.write_errors:
+            raise self.write_errors.pop(0)
         self.inserts.append((df, write_options))
 
     def get_feature(self, name):
@@ -204,6 +206,31 @@ def test_failed_read_raises_instead_of_reading_as_empty(fake_hopsworks):
         HopsworksStore(_settings(), sleep=waits.append).read(RAW_OBSERVATIONS)
     assert "HW-SECRET" not in str(err.value)
     assert fg.reads == 3 and waits == [2.0, 4.0]
+
+
+def test_failed_write_is_retried(fake_hopsworks):
+    # Seen live on 21 Dec: a passing storage error ended an agent run. Rows are upserted
+    # on the primary key, so writing them again cannot duplicate them.
+    fs, _ = fake_hopsworks
+    fg = fs.groups["raw_observations"] = FakeFG("raw_observations", None)
+    fg.write_errors = [OSError("Generic HdfsObjectStore error")]
+    waits = []
+    rows, _ = core.raw_rows(collection([H0]), "r1", H0)
+    n = HopsworksStore(_settings(), sleep=waits.append).insert(RAW_OBSERVATIONS, rows)
+    assert n == len(rows) and len(fg.inserts) == 1 and waits == [2.0]
+
+
+def test_write_that_keeps_failing_raises_without_the_message(fake_hopsworks):
+    fs, _ = fake_hopsworks
+    fg = fs.groups["raw_observations"] = FakeFG("raw_observations", None)
+    fg.write_errors = [OSError("token=HW-SECRET")] * 3
+    waits = []
+    with pytest.raises(StoreWriteError, match="after 3 attempts: OSError") as err:
+        HopsworksStore(_settings(), sleep=waits.append).insert(
+            RAW_OBSERVATIONS, core.raw_rows(collection([H0]), "r1", H0)[0]
+        )
+    assert "HW-SECRET" not in str(err.value)
+    assert not fg.inserts and waits == [2.0, 4.0]
 
 
 def test_group_lookup_errors_propagate(fake_hopsworks):
