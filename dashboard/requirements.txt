@@ -1,0 +1,15 @@
+# Dashboard on a host such as Streamlit Community Cloud, which installs the requirements
+# file next to the entry point. Training libraries and Torch are not needed there.
+-c ../constraints.txt  # exact tested versions
+numpy>=2.1
+pandas>=2.2,<3  # hopsworks requires pandas<3
+pyarrow>=17.0
+requests>=2.32
+tenacity>=9.0
+pydantic>=2.9
+pydantic-settings>=2.5
+scipy>=1.14
+joblib>=1.4
+hopsworks[python]>=5.2,<5.3  # reads the Feature Store
+langgraph>=1.0
+streamlit>=1.68  # st.grid and st.echarts_chart

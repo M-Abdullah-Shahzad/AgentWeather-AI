@@ -1,0 +1,21 @@
+# Dependencies for the Docker pipeline image: ingestion, features and the Hopsworks
+# client, daily training, SHAP and the LangGraph/Groq agent runtime. Streamlit
+# and FastAPI services are installed by their application deployment.
+-c constraints.txt  # exact tested versions
+numpy>=2.1
+pandas>=2.2,<3  # hopsworks requires pandas<3
+pyarrow>=17.0
+requests>=2.32
+tenacity>=9.0
+python-dotenv>=1.0
+pydantic>=2.9
+pydantic-settings>=2.5
+# Same minor version as the Hopsworks Serverless backend (5.2); a newer client warns
+hopsworks[python]>=5.2,<5.3
+# Training (python -m agentweather.cli train). torch is optional: without it the LSTM
+# family is skipped and the report says so.
+scikit-learn>=1.9,<1.10  # saved models load only in the minor version that wrote them
+statsmodels>=0.14
+joblib>=1.4
+shap>=0.46
+langgraph>=1.0

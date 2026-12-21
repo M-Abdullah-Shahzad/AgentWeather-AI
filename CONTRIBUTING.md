@@ -27,7 +27,11 @@ git push -u origin feature/<short-name>
 
 Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `ci:`, `chore:`.
 
-## Local checks
+## Testing rules
+
+- **Nothing is pushed if tests fail.** The `pre-push` hook in `.githooks/` runs `ruff check .` and `pytest` and blocks the push on failure. The setup script enables it (`git config core.hooksPath .githooks`).
+- **Nothing is merged if tests fail.** `dev`, `staging` and `main` are protected: the CI `lint-test` check must pass, direct pushes are blocked, and the rule also applies to admins.
+- Every new module ships with unit tests, and every PR fills in the **Testing** section of the PR template.
 
 ```bash
 ruff check .
