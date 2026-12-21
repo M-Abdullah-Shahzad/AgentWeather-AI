@@ -1,8 +1,9 @@
 # AgentWeather runtime dependencies (Python 3.13)
 
 # --- Core data ---
+-c constraints.txt  # exact tested versions
 numpy>=2.1
-pandas>=2.2
+pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0
 requests>=2.32
 tenacity>=9.0
@@ -11,10 +12,11 @@ pydantic>=2.9
 pydantic-settings>=2.5
 
 # --- Feature Store & Model Registry ---
-hopsworks[python]>=4.2
+# Same minor version as the Hopsworks Serverless backend (5.2); a newer client warns
+hopsworks[python]>=5.2,<5.3
 
 # --- Modelling ---
-scikit-learn>=1.5
+scikit-learn>=1.9,<1.10  # saved models load only in the minor version that wrote them
 statsmodels>=0.14          # SARIMAX
 torch>=2.5                 # LSTM (CPU wheel is enough)
 joblib>=1.4
@@ -25,9 +27,10 @@ shap>=0.46
 
 # --- Agentic layer ---
 langgraph>=1.0
-langchain-core>=1.0
-langchain-groq>=1.0
 
 # --- Dashboard ---
-streamlit>=1.40
-plotly>=5.24
+streamlit>=1.68  # st.grid and st.echarts_chart
+
+# --- API ---
+fastapi>=0.115
+uvicorn[standard]>=0.30
