@@ -26,6 +26,7 @@ from agentweather.feature_store.schemas import (
     validate,
 )
 from agentweather.features.schema import TS
+from agentweather.hopsworks_login import login
 
 log = logging.getLogger(__name__)
 
@@ -153,16 +154,7 @@ class HopsworksStore:
 
     def connect(self) -> Any:
         if self._fs is None:
-            s = self.settings
-            key = s.hopsworks_api_key.get_secret_value()
-            if not key or not s.hopsworks_project:
-                raise RuntimeError("HOPSWORKS_API_KEY and HOPSWORKS_PROJECT must be set")
-            import hopsworks  # heavy; only needed when talking to Hopsworks
-
-            kwargs: dict[str, Any] = {"project": s.hopsworks_project, "api_key_value": key}
-            if s.hopsworks_host:
-                kwargs["host"] = s.hopsworks_host
-            self._project = hopsworks.login(**kwargs)
+            self._project = login(self.settings)
             self._fs = self._project.get_feature_store()
         return self._fs
 

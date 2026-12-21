@@ -19,6 +19,13 @@ from agentweather.training.registry import (
 )
 
 
+def _hopsworks(project):
+    hosts = SimpleNamespace(SAAS_HOST="serverless.example.org")
+    return SimpleNamespace(
+        login=lambda **kwargs: project, constants=SimpleNamespace(HOSTS=hosts)
+    )
+
+
 def test_registry_gate_promotes_better_and_rejects_worse(tmp_path):
     run = tmp_path / "20260101T000000Z"
     for target in ("temperature_c",):
@@ -109,7 +116,7 @@ def test_hopsworks_registry_only_creates_a_better_model(tmp_path, monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "hopsworks",
-        type("Hopsworks", (), {"login": staticmethod(lambda **kwargs: project)})(),
+        _hopsworks(project),
     )
     run = tmp_path / "run"
     (run / "aqi").mkdir(parents=True)
@@ -179,7 +186,7 @@ def test_hopsworks_champion_loader_downloads_model_artifact(tmp_path, monkeypatc
     monkeypatch.setitem(
         sys.modules,
         "hopsworks",
-        type("Hopsworks", (), {"login": staticmethod(lambda **kwargs: project)})(),
+        _hopsworks(project),
     )
     settings = Settings(
         _env_file=None,

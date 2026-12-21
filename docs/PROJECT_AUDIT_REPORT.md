@@ -22,8 +22,8 @@ version. The owner approved the release with it open.
   Streamlit account.
 - **Production:** Hopsworks holds the full history from January 2024, all logs and the 8 models in
   service. The code is on `main`, where GitHub runs the hourly and daily workflows.
-- **Issues:** of the 28 open on 15 December, **23 are fixed** and 5 remain. Two new issues were
-  found. **7 are open:** 1 Critical, 0 High, 3 Medium, 3 Low. The 10 issues fixed locally before the
+- **Issues:** of the 28 open on 15 December, **23 are fixed** and 5 remain. Three new issues were
+  found. **8 are open:** 1 Critical, 0 High, 3 Medium, 4 Low. The 10 issues fixed locally before the
   audit are now committed.
 - **Tests:** 368 passed, 0 failed, 2 skipped, 94% coverage. Lint is clean. In Docker: 357 passed,
   13 skipped (files and packages the image leaves out on purpose).
@@ -113,11 +113,11 @@ succeed; M11 needs the public dashboard and the closing of C1.
 |---|---|---|---|---|---|
 | Open on 15 December | 1 | 3 | 12 | 12 | 28 |
 | Fixed since | 0 | 3 | 10 | 10 | **23** |
-| New | 0 | 0 | 1 | 1 | 2 |
-| **Open now** | **1** | **0** | **3** | **3** | **7** |
+| New | 0 | 0 | 1 | 2 | 3 |
+| **Open now** | **1** | **0** | **3** | **4** | **8** |
 | Fixed before the audit (F1–F10), now committed | 1 | 3 | 4 | 2 | 10 |
 
-In all, 40 issues were found: 33 are fixed and 7 are open.
+In all, 41 issues were found: 33 are fixed and 8 are open.
 
 ### Open
 
@@ -130,6 +130,7 @@ In all, 40 issues were found: 33 are fixed and 7 are open.
 | L6 | Low | The cold (< −10 °C) and strong-wind (> 17 m/s) alerts have never been tested on real events | **Limitation:** neither has happened since 2024 |
 | L11 | Low | AQI is calculated from single hours and capped at 500 | **Limitation**, documented in the report |
 | L13 | Low | A temporary Hopsworks storage error ends an agent run, because writes are not retried | Seen once on 21 Dec; the repeated run worked. The next hourly run also repeats the work |
+| L14 | Low | An empty `HOPSWORKS_HOST`, which GitHub Actions and Docker Compose pass for an unset variable, stops every Hopsworks login | Found in the first run on `main`. **Worked around** by setting the repository variable; the code fix waits on branch `fix/hopsworks-empty-host` for the next merge |
 
 ### Fixed since 15 December
 
@@ -261,10 +262,10 @@ before.
 
 ## Verdict
 
-AgentWeather is **94% complete against the assignment and 91% by milestone**, and released. Of 40
-issues found, **33 are fixed** and **7 remain**: one Critical issue blocked outside the project and
+AgentWeather is **94% complete against the assignment and 91% by milestone**, and released. Of 41
+issues found, **33 are fixed** and **8 remain**: one Critical issue blocked outside the project and
 released under the owner's exception, three Medium (one partly fixed, one owner action, one
-limitation of the data) and three Low. Alerts and drift detection, the two High-severity gaps, now
+limitation of the data) and four Low. Alerts and drift detection, the two High-severity gaps, now
 work and are measured on unseen data.
 
 The remaining requirement is the public dashboard. C1 closes when Hopsworks allows a patched

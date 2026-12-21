@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from agentweather.config import Settings
+from agentweather.hopsworks_login import login
 
 log = logging.getLogger(__name__)
 
@@ -109,15 +110,7 @@ def _parse_time(value: Any) -> datetime | None:
 
 
 def open_hopsworks_registry(settings: Settings):
-    key = settings.hopsworks_api_key.get_secret_value()
-    if not key or not settings.hopsworks_project:
-        raise RuntimeError("Hopsworks credentials are required for the managed model registry")
-    import hopsworks
-
-    kwargs = {"project": settings.hopsworks_project, "api_key_value": key}
-    if settings.hopsworks_host:
-        kwargs["host"] = settings.hopsworks_host
-    return hopsworks.login(**kwargs).get_model_registry()
+    return login(settings).get_model_registry()
 
 
 def hopsworks_champion(registry, target: str):

@@ -122,7 +122,9 @@ def fake_hopsworks(monkeypatch):
         logins.append(kw)
         return Project()
 
-    monkeypatch.setitem(sys.modules, "hopsworks", types.SimpleNamespace(login=login))
+    hosts = types.SimpleNamespace(SAAS_HOST="serverless.example.org")
+    module = types.SimpleNamespace(login=login, constants=types.SimpleNamespace(HOSTS=hosts))
+    monkeypatch.setitem(sys.modules, "hopsworks", module)
     return fs, logins
 
 
@@ -131,11 +133,18 @@ def _settings(**kw):
     return Settings(_env_file=None, **{**base, **kw})
 
 
-def test_login_uses_settings_and_optional_host(fake_hopsworks):
+def test_login_always_names_the_host(fake_hopsworks, monkeypatch):
+    # GitHub Actions and Docker Compose pass an unset variable as an empty string. The
+    # client would read it from the environment and fail, so the host is always explicit.
+    monkeypatch.setenv("HOPSWORKS_HOST", "")
     fs, logins = fake_hopsworks
     HopsworksStore(_settings()).connect()
     HopsworksStore(_settings(hopsworks_host="hw.example.org")).connect()
-    assert logins[0] == {"project": "agentweather", "api_key_value": "HW-SECRET"}
+    assert logins[0] == {
+        "project": "agentweather",
+        "api_key_value": "HW-SECRET",
+        "host": "serverless.example.org",
+    }
     assert logins[1]["host"] == "hw.example.org"
 
 
