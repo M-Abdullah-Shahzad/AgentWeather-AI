@@ -24,8 +24,9 @@ Repository **variables** (not secret): `CITY_NAME`, `CITY_LAT`, `CITY_LON`, `TIM
 
 The Drift Agent needs no GitHub secret. The workflows pass it the run's own token, which may only
 start workflows and open issues in this repository, and expires when the run ends. A
-`GH_DISPATCH_TOKEN` secret from an earlier setup is unused: delete it and revoke the token at
-GitHub → Settings → Developer settings.
+`GH_DISPATCH_TOKEN` secret from an earlier setup was deleted on 21 December 2026. Revoke the token
+itself at GitHub → Settings → Developer settings → Personal access tokens, and remove any copy from
+a local `.env`.
 
 Set a secret without showing it in the terminal history:
 

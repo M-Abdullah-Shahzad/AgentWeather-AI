@@ -21,7 +21,7 @@ Hopsworks can fix it; the owner approved the release with it. The full audit is 
 | 10 | Production Feature Store and Model Registry loaded | **Done**, 21 December |
 | 11 | Both workflows run from `main` | **Done** when started by hand, 21 December: ingest and agents; training in 31 minutes. Scheduled runs not yet seen |
 | 12 | Dashboard deployed and its URL published | Owner: needs a Streamlit Community Cloud account ([guide](DEPLOYMENT.md#4-dashboard-on-streamlit-community-cloud)) |
-| 13 | Old `GH_DISPATCH_TOKEN` deleted and revoked | Owner action; no branch reads the secret |
+| 13 | Old `GH_DISPATCH_TOKEN` deleted and revoked | Secret **deleted**, 21 December. Owner: revoke the token; no branch reads it |
 
 ## After the release
 

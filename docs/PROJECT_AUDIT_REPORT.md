@@ -129,7 +129,7 @@ branch `fix/remaining-issues`; they reach `main` with its merge.
 | ID | Severity | Issue | Why it is open |
 |---|---|---|---|
 | C1 | Critical | `fsspec 2025.10.0` has `PYSEC-2026-4217`. Every Hopsworks release up to 5.3.1 (17 December) and its `main` branch require `fsspec<2025.12.0`; the fix is 2026.6.0 | **Blocked** upstream. The audit stays blocking; nothing is suppressed |
-| M6 | Medium | The old `GH_DISPATCH_TOKEN` has full `repo` access and expires on 13 January 2027 | No branch reads the secret: workflows pass their own short-lived token under that name. **Owner action:** delete the repository secret and revoke the token |
+| M6 | Medium | The old `GH_DISPATCH_TOKEN` has full `repo` access and expires on 13 January 2027 | No branch reads the secret: workflows pass their own short-lived token under that name. The repository secret was deleted on 21 December. **Owner action:** revoke the token in GitHub settings |
 | M13 | Medium | Heavy rain (> 10 mm/h) is announced in 6% of cases | **Limitation**, now measured against a weather-service model too. Combining our rain chance and amount reaches 6–11% recall. Open-Meteo's numerical forecasts, issued a day ahead, catch 45% of heavy rain at a 4 mm/h trigger, but only 26% of those warnings come true, and no rule kept 50% precision on both years (36 and 83 events). The general rain alert was active before 78% of heavy rain |
 | L11 | Low | AQI is calculated from single hours and capped at 500 | **Owner decision.** About 10% of hours sit at the cap. Lifting it, or using 24-hour averages, changes the stored history: a new Feature Store version, a full production reload and new air-quality models |
 
@@ -252,7 +252,7 @@ before.
 | Workflows | Actions pinned to commits. CI is read-only. The two pipeline workflows also get `actions: write` and `issues: write`, for the drift agent; their token is passed only to the agent step |
 | Containers | Non-root, no extra privileges, only the settings each service uses |
 | API | No login; listens on this computer only |
-| GitHub token | Not read by any branch; the secret still exists (M6) |
+| GitHub token | Not read by any branch; the secret was deleted on 21 December; the token is not yet revoked (M6) |
 
 ---
 
@@ -265,7 +265,7 @@ before.
    exception.
 2. **Public dashboard:** deploy with the owner's Streamlit account.
 3. **Scheduled runs:** confirm the hourly and daily workflows succeed on `main`.
-4. **Owner actions:** delete the `GH_DISPATCH_TOKEN` secret and revoke the token (M6); decide on
+4. **Owner actions:** revoke the old `GH_DISPATCH_TOKEN`, whose secret is already deleted (M6); decide on
    the AQI scale (L11); install the Visual C++ runtime on this computer to train the LSTM locally
    again.
 
