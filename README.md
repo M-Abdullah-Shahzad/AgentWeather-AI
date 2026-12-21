@@ -229,9 +229,9 @@ volume; set it to `hopsworks` in `.env` to use the remote Feature Store instead.
 **Security gate:** the newest Hopsworks release (5.3.1, 17 December 2026) and its `main` branch still have a dependency constraint that resolves
 `fsspec` below 2025.12, while `pip-audit` reports `PYSEC-2026-4217` for that
 compatible release. The fixed `fsspec` release is outside Hopsworks' declared
-range. CI intentionally fails the application dependency audit until the
-upstream constraint is fixed or a supported replacement is chosen; do not
-deploy this pipeline image while that finding remains.
+range. CI keeps failing the dependency audit until the upstream constraint is fixed or a
+supported replacement is chosen; nothing is suppressed. The owner approved the 21 December 2026
+release with this finding open: AgentWeather never opens the reference files it concerns.
 
 | File | Purpose |
 |---|---|
@@ -348,11 +348,11 @@ Work happens on `feature/*` branches cut from **`dev`**. Each release candidate 
 ## 🗺️ Roadmap
 
 The implementation for ingestion, feature engineering, training, registry, monitoring,
-agents, API, dashboard, automation and Compose is present. Release readiness is still
-blocked on:
+agents, API, dashboard, automation and Compose is present and released to `main`.
 
+- [x] Load the production Feature Store and Model Registry (21 December 2026).
+- [x] Release to `main` (21 December 2026, with the owner's approval of the open `fsspec` finding).
 - [ ] Resolve the Hopsworks `fsspec` security conflict without suppressing the audit (waiting for Hopsworks).
-- [ ] Merge to `main`, load the production Feature Store and run both scheduled workflows.
 - [ ] Deploy the dashboard and publish its URL.
 
 The exact release evidence and remaining external actions are recorded in

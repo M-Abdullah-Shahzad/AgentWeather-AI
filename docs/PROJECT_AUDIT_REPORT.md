@@ -1,8 +1,8 @@
 # AgentWeather AI: project audit report
 
 **First audit:** 15 December 2026. **Updated:** 21 December 2026, after the completion phase.
-**Covers:** branch `fix/audit-bugs-and-dashboard` (PR #16) with the work committed on 21 December,
-and the `dev`, `staging` and `main` branches.
+**Covers:** the release of 21 December 2026 (PR #16, promoted from `dev` through `staging` to
+`main`) and the production Hopsworks project.
 **Method:** the full test suite, lint, the dependency audit, Docker builds and container tests,
 live runs against every provider, a replay of two years of forecasts, and GitHub settings.
 
@@ -13,13 +13,17 @@ Labels: **Verified** (seen working in this audit), **Unverified** (not exercised
 
 ## Executive summary
 
-**Verdict: the application is complete and tested, but it cannot be released yet.** One required
-package has a known vulnerability, and Hopsworks does not allow the fixed version.
+**Verdict: the application is complete, tested and released, with one approved security
+exception.** One required package has a known vulnerability, and Hopsworks does not allow the fixed
+version. The owner approved the release with it open.
 
-- **Completion: 89%** of the assignment's requirements (29 complete, 6 partial, 1 missing, of 36).
-  It was 83% on 15 December.
-- **Issues:** of the 28 open on 15 December, **23 are fixed** and 5 remain. One new issue was split
-  off. **6 are open:** 1 Critical, 0 High, 3 Medium, 2 Low. The 10 issues fixed locally before the
+- **Completion: 94%** of the assignment's requirements (32 complete, 3 partial, 1 missing, of 36).
+  It was 83% on 15 December. The missing item is the public dashboard, which needs the owner's
+  Streamlit account.
+- **Production:** Hopsworks holds the full history from January 2024, all logs and the 8 models in
+  service. The code is on `main`, where GitHub runs the hourly and daily workflows.
+- **Issues:** of the 28 open on 15 December, **23 are fixed** and 5 remain. Two new issues were
+  found. **7 are open:** 1 Critical, 0 High, 3 Medium, 3 Low. The 10 issues fixed locally before the
   audit are now committed.
 - **Tests:** 368 passed, 0 failed, 2 skipped, 94% coverage. Lint is clean. In Docker: 357 passed,
   13 skipped (files and packages the image leaves out on purpose).
@@ -27,8 +31,9 @@ package has a known vulnerability, and Hopsworks does not allow the fixed versio
   93%, extreme heat 88%.
 - **Drift detection now sees large shifts.** A thermometer 8 °C too high is caught in 94% of weeks,
   a stuck sensor in every week; ordinary weeks raise 2.4% false signals.
-- **Releases are blocked by settings, not by habit.** `dev`, `staging` and `main` now require the
-  lint and test, Docker and dependency-audit checks. PR #7 can no longer be merged.
+- **Merges are guarded by settings.** `dev`, `staging` and `main` require the lint and test,
+  Docker and dependency-audit checks. The audit requirement was lifted for this one release only,
+  with the owner's approval, and restored after it.
 
 ---
 
@@ -36,8 +41,8 @@ package has a known vulnerability, and Hopsworks does not allow the fixed versio
 
 ### Against the assignment
 
-A complete item counts 1, a partial item 0.5: (29 + 3) / 36 = **89%**. Counting only complete
-items gives 81%.
+A complete item counts 1, a partial item 0.5: (32 + 1.5) / 36 = **94%** (93.75%). Counting only
+complete items gives 89%.
 
 | # | Requirement | Status | Evidence or gap |
 |---|---|---|---|
@@ -45,8 +50,8 @@ items gives 81%.
 | 2 | Fuse and time-align sources | Complete | One row per hour, no duplicates |
 | 3 | Documented imputation | Complete | Tests; report section 2 |
 | 4 | Time and derived features | Complete | Tests |
-| 5 | Features and raw data in Hopsworks | Partial | Works live on test tables; the production project is still empty |
-| 6 | Run hourly | Partial | Workflow written and tested; GitHub schedules it only from `main` |
+| 5 | Features and raw data in Hopsworks | Complete | Production loaded 21 Dec: 77,167 raw rows, 26,052 feature hours, 25,832 label rows; read back without duplicates |
+| 6 | Run hourly | Partial | On `main` since 21 Dec; complete once the scheduled runs are seen succeeding |
 | 7 | Backfill with the same pipeline | Complete | 1 Jan 2024 to today. After a 5-day outage, 124 of 124 hours were recovered on 21 Dec |
 | 8 | Targets 24 hours ahead | Complete | 25,807 label rows |
 | 9 | Newest 24 hours used for forecasting only | Complete | Tests |
@@ -56,7 +61,7 @@ items gives 81%.
 | 13 | Compare with the value 24 hours ago | Complete | Every model, every output |
 | 14 | RMSE, MAE, R² | Complete | Brier score and angle error where those suit better |
 | 15 | Model Registry with a promotion gate | Complete | Local, and live on Hopsworks on 21 Dec |
-| 16 | Train daily and on drift | Partial | Workflow written and tested; runs only from `main` |
+| 16 | Train daily and on drift | Partial | On `main` since 21 Dec. A full run takes about 45 minutes here against a 300-minute limit; first runner result pending |
 | 17 | Four agents in one graph with shared state | Complete | Live runs |
 | 18 | Forecast Agent | Complete | 192 forecasts per run, each with confidence and typical error |
 | 19 | Alert Agent for all six metrics | Complete | Measured on unseen data; heavy rain is weak (M13) |
@@ -67,7 +72,7 @@ items gives 81%.
 | 24 | Forecast Ledger | Complete | |
 | 25 | Agent call log and failure log | Complete | Includes tokens and remaining quota |
 | 26 | Drift log | Complete | |
-| 27 | All logs in the Feature Store | Partial | Same position as item 5 |
+| 27 | All logs in the Feature Store | Complete | All 9 log and result tables in production |
 | 28 | Dashboard on a public host | **Missing** | Ready to deploy; needs the owner's Streamlit account and the code on `main` |
 | 29 | Forecasts for six metrics and the written report | Complete | |
 | 30 | Agent Activity panel with alerts | Complete | |
@@ -75,31 +80,30 @@ items gives 81%.
 | 32 | Drift events and failed agent calls | Complete | |
 | 33 | EDA of each metric | Complete | Notebook and figures |
 | 34 | Explainability | Complete | SHAP for all 8 outputs |
-| 35 | Repository contains the automated system | Partial | Complete on PR #16; not on `main` |
+| 35 | Repository contains the automated system | Complete | Released to `main` on 21 Dec |
 | 36 | Project report | Complete | [REPORT.md](REPORT.md) |
 
 ### By milestone
 
 Each milestone is scored on five gates: **built**, **tests pass**, **seen working at runtime**,
-**merged into `dev`**, and **no open Critical or High issue**. Nothing can be merged while C1 is
-open, so no milestone passes the fourth gate.
+**merged and released**, and **no open Critical or High issue**.
 
-| Milestone | Built | Tests | Runtime | Merged | No Critical/High | Progress |
+| Milestone | Built | Tests | Runtime | Released | No Critical/High | Progress |
 |---|---|---|---|---|---|---|
-| M1 Ingestion and features | Yes | Yes | Yes | No | Yes | 80% |
-| M2 Feature Store | Yes | Yes | Yes | No | No (C1) | 60% |
-| M3 Training | Yes | Yes | Yes | No | Yes | 80% |
-| M4 Model registry | Yes | Yes | Yes | No | Yes | 80% |
-| M5 Monitoring and SHAP | Yes | Yes | Yes | No | Yes | 80% |
-| M6 Agents | Yes | Yes | Yes | No | Yes | 80% |
-| M7 API | Yes | Yes | Yes | No | Yes | 80% |
-| M8 Dashboard | Yes | Yes | Yes | No | Yes | 80% |
-| M9 Automation | Yes | Yes | No | No | Yes | 60% |
-| M10 Docker | Yes | Yes | Yes | No | Yes | 80% |
-| M11 Release and documentation | No | Yes | No | No | No (C1) | 20% |
+| M1 Ingestion and features | Yes | Yes | Yes | Yes | Yes | 100% |
+| M2 Feature Store | Yes | Yes | Yes | Yes | No (C1) | 80% |
+| M3 Training | Yes | Yes | Yes | Yes | Yes | 100% |
+| M4 Model registry | Yes | Yes | Yes | Yes | Yes | 100% |
+| M5 Monitoring and SHAP | Yes | Yes | Yes | Yes | Yes | 100% |
+| M6 Agents | Yes | Yes | Yes | Yes | Yes | 100% |
+| M7 API | Yes | Yes | Yes | Yes | Yes | 100% |
+| M8 Dashboard | Yes | Yes | Yes | Yes | Yes | 100% |
+| M9 Automation | Yes | Yes | No | Yes | Yes | 80% |
+| M10 Docker | Yes | Yes | Yes | Yes | Yes | 100% |
+| M11 Release and documentation | No | Yes | No | Yes | No (C1) | 40% |
 
-The average is **71%** (65% on 15 December). It is lower than the 89% above because it also counts
-merging and release.
+The average is **91%** (65% on 15 December). M9 counts as seen working once the scheduled runs
+succeed; M11 needs the public dashboard and the closing of C1.
 
 ---
 
@@ -109,11 +113,11 @@ merging and release.
 |---|---|---|---|---|---|
 | Open on 15 December | 1 | 3 | 12 | 12 | 28 |
 | Fixed since | 0 | 3 | 10 | 10 | **23** |
-| New | 0 | 0 | 1 | 0 | 1 |
-| **Open now** | **1** | **0** | **3** | **2** | **6** |
+| New | 0 | 0 | 1 | 1 | 2 |
+| **Open now** | **1** | **0** | **3** | **3** | **7** |
 | Fixed before the audit (F1–F10), now committed | 1 | 3 | 4 | 2 | 10 |
 
-In all, 39 issues were found: 33 are fixed and 6 are open.
+In all, 40 issues were found: 33 are fixed and 7 are open.
 
 ### Open
 
@@ -125,6 +129,7 @@ In all, 39 issues were found: 33 are fixed and 6 are open.
 | M13 | Medium | Heavy rain (> 10 mm/h) is announced in 6% of cases | **Limitation** of the data: models see that it will rain, not how hard. The general rain alert was active before 78% of heavy rain. Split from H1 |
 | L6 | Low | The cold (< −10 °C) and strong-wind (> 17 m/s) alerts have never been tested on real events | **Limitation:** neither has happened since 2024 |
 | L11 | Low | AQI is calculated from single hours and capped at 500 | **Limitation**, documented in the report |
+| L13 | Low | A temporary Hopsworks storage error ends an agent run, because writes are not retried | Seen once on 21 Dec; the repeated run worked. The next hourly run also repeats the work |
 
 ### Fixed since 15 December
 
@@ -223,9 +228,10 @@ before.
 |---|---|---|
 | OpenWeather, Open-Meteo, AQICN | Verified | Ingest on 21 Dec. OpenWeather's history service returned 504 once during the backfill test; that day was marked partial and the run continued |
 | Groq | Verified | 51 of 51 calls succeeded (15–21 Dec), median 1.4 s, about 25,000 tokens. Free plan only |
-| Hopsworks | Verified on test tables, 21 Dec | Model registered, a worse one refused, then downloaded and loaded; backfill; two ingests (new rows readable in 2 s) and two agent runs, the second repeating no alert; no duplicates on read-back; test tables, feature view and model deleted afterwards. The production project is still empty |
+| Hopsworks, test tables | Verified, 21 Dec | Model registered, a worse one refused, then downloaded and loaded; backfill; two ingests (new rows readable in 2 s) and two agent runs, the second repeating no alert; no duplicates on read-back; everything deleted afterwards |
+| Hopsworks, production | Verified, 21 Dec | History, logs and 8 models loaded and read back. Ingest and an agent run that loaded every model from the registry and stored 192 forecasts (L13 seen once) |
 | API and dashboard | Verified | Compose stack, 21 Dec |
-| GitHub dispatch and issue | Unverified | Needs the workflows on `main` |
+| GitHub workflows, dispatch and issue | Pending | On `main` since 21 Dec; see Actions |
 
 ---
 
@@ -242,23 +248,24 @@ before.
 
 ---
 
-## 7. What blocks a production release
+## 7. What remains
 
-1. **C1.** Blocked upstream. All three branches require the audit, so nothing merges until it passes.
-2. **Owner approval** to merge PR #16 into `dev` and promote to `staging` and `main`.
-3. **First production run:** load Hopsworks, then let both workflows run from `main`.
-4. **Public dashboard:** deploy with the owner's Streamlit account.
-5. **Owner actions:** delete `GH_DISPATCH_TOKEN` and revoke the token (M6); install the Visual C++
+1. **C1.** Blocked upstream. The owner approved this release with it open. The audit is required
+   again, so later merges wait for the fix or another approved exception.
+2. **Public dashboard:** deploy with the owner's Streamlit account.
+3. **Scheduled runs:** confirm the hourly and daily workflows succeed on `main`.
+4. **Owner actions:** delete `GH_DISPATCH_TOKEN` and revoke the token (M6); install the Visual C++
    runtime on this computer to train the LSTM locally again.
 
 ---
 
 ## Verdict
 
-AgentWeather is **89% complete against the assignment and 71% by milestone**. Of 39 issues found,
-**33 are fixed** and **6 remain**: one Critical issue blocked outside the project, three Medium (one
-partly fixed, one owner action, one limitation of the data) and two Low limitations. Alerts and
-drift detection, the two High-severity gaps, now work and are measured on unseen data.
+AgentWeather is **94% complete against the assignment and 91% by milestone**, and released. Of 40
+issues found, **33 are fixed** and **7 remain**: one Critical issue blocked outside the project and
+released under the owner's exception, three Medium (one partly fixed, one owner action, one
+limitation of the data) and three Low. Alerts and drift detection, the two High-severity gaps, now
+work and are measured on unseen data.
 
-It becomes releasable when Hopsworks allows a patched `fsspec`, or when the owner approves a tested
-replacement for the Hopsworks client.
+The remaining requirement is the public dashboard. C1 closes when Hopsworks allows a patched
+`fsspec`, or when the owner approves a tested replacement for the Hopsworks client.

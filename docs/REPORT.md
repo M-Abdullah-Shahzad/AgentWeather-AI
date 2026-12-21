@@ -10,8 +10,8 @@ agents that forecast, warn, write a report and watch for drift.
   is marked low confidence.
 - On days the models had never seen, alerts announced 93% of unhealthy-air periods, 88% of extreme
   heat and 68% of rain. Heavy rain cannot be forecast reliably.
-- The complete system runs on one computer and in Docker. It is not released: a required package has
-  a known vulnerability that Hopsworks does not yet let us fix (section 7).
+- The system runs on Hopsworks and GitHub Actions and was released on 21 December 2026. One
+  required package has a known vulnerability that Hopsworks does not yet let us fix (section 7).
 
 ## 1. Data sources
 
@@ -195,14 +195,15 @@ An alert whose numbers differ from the verified ones is discarded.
 ## 7. Known limits
 
 - **Security:** Hopsworks requires a version of `fsspec` with a known vulnerability, and no Hopsworks
-  release allows the fixed one. The automatic check stays red, so nothing is released until this is
-  resolved. See [RELEASE_READINESS.md](RELEASE_READINESS.md).
+  release allows the fixed one. The automatic check stays red. The owner approved the release with
+  this finding open, because AgentWeather never opens the files it concerns. See
+  [RELEASE_READINESS.md](RELEASE_READINESS.md).
 - **Heavy rain** cannot be forecast with this data. The models see that it will rain, not how hard,
   so the heavy-rain alert catches 6% of cases. The general rain alert was active before 78% of them.
 - **Humidity one hour ahead** is still worse than assuming no change, until its model is refitted by
   14 January.
 - **Wind** is only slightly predictable here.
-- The scheduled workflows and a public dashboard need the code on `main`, so neither has run yet.
+- The public dashboard is not deployed yet.
 
 ## 8. Testing
 

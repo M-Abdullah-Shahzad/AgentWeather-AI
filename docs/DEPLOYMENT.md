@@ -3,8 +3,9 @@
 AgentWeather runs on three free managed services: Hopsworks (data and models), GitHub Actions
 (schedules) and Streamlit Community Cloud (dashboard).
 
-**Do not deploy while the dependency audit is red.** The open finding is described in
-[RELEASE_READINESS.md](RELEASE_READINESS.md#security-dependency-status).
+**The dependency audit is red** because of one finding in a package Hopsworks requires. The owner
+approved deploying with it on 21 December 2026; see
+[RELEASE_READINESS.md](RELEASE_READINESS.md#security-the-fsspec-finding).
 
 ## 1. Credentials
 
@@ -41,6 +42,9 @@ and never billed (`python -m agentweather.cli check-groq`). On any other plan, a
 `GROQ_API_KEY` the agents use their standard templates.
 
 ## 2. First load of the Feature Store
+
+Done on 21 December 2026: the history from 1 January 2024, all logs and the 8 models in service were
+copied into the production project. For a new project:
 
 On Windows, security policy can block a Hopsworks client library, so these commands use Docker.
 
