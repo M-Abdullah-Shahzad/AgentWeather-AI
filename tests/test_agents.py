@@ -14,8 +14,10 @@ from agentweather.agents.graph import (
 from agentweather.agents.rules import (
     ALERT_RULES,
     AUDIENCES,
+    RULES,
     describe_value,
     forecast_digest,
+    template_alert,
     template_report,
 )
 from agentweather.config import Settings
@@ -39,7 +41,7 @@ def _forecast_provider(overrides=None):
         "aqi": 50.0,
         "temperature_c": 20.0,
         "precip_mm": 1.0,
-        "rain_probability": 0.1,
+        "rain_probability": 0.05,
         "humidity_pct": 50.0,
         "uv_index": 1.0,
         "wind_speed_ms": 3.0,
@@ -213,7 +215,7 @@ def _agents(tmp_path, store, *, overrides=None, drift=(), prompts=None, dispatch
 
 class _FlatModel:
     def predict(self, frame, origins):
-        return np.full((len(origins), 24, 2), 0.5)
+        return np.full((len(origins), 24, 2), 0.05)  # no rain alert
 
 
 def _champion_settings(monkeypatch, tmp_path):
@@ -397,6 +399,8 @@ def test_model_drift_is_detected_on_every_backend(monkeypatch, tmp_path, backend
                     "target_ts": hours,
                     "horizon": 1,
                     "value": observed[hours].to_numpy() + error,
+                    "confidence": "high",
+                    "typical_error": 1.5,
                     "forecast_at": hours,
                     "model": "ridge",
                     "model_version": version,
@@ -424,3 +428,184 @@ def test_model_drift_is_detected_on_every_backend(monkeypatch, tmp_path, backend
     assert [r.metric for r in results] == ["temperature_c"]
     assert results[0].score == pytest.approx(2.0)  # only the current version's error
     assert results[0].drifted
+
+
+# --- partial model failures ---------------------------------------------------------
+
+
+class _BrokenModel:
+    def predict(self, frame, origins):
+        raise ValueError("internal detail")
+
+
+class _NanModel:
+    def predict(self, frame, origins):
+        return np.full((len(origins), 24, 2), np.nan)
+
+
+def _run_with_models(monkeypatch, tmp_path, load):
+    store = MemoryStore()
+    features = synthetic_features(days=10)
+    store.insert(WEATHER_FEATURES, features)
+    monkeypatch.setattr(graph, "load_registered_champion", load)
+    deps = AgentDependencies(
+        Settings(_env_file=None, local_data_dir=str(tmp_path)),
+        store,
+        llm_call=lambda model, prompt: "text",
+    )
+    return store, build_weather_graph(deps).invoke({"now": features["ts"].max().isoformat()})
+
+
+def test_one_unusable_model_does_not_stop_the_other_forecasts(monkeypatch, tmp_path):
+    loads = []
+
+    def load(settings, target, root):
+        loads.append(target)
+        if target == "aqi":
+            raise ModuleNotFoundError("C:/private/path")
+        if target == "wind_speed_ms":
+            raise KeyError(target)
+        model = {"uv_index": _BrokenModel(), "humidity_pct": _NanModel()}.get(target)
+        return model or _FlatModel(), {"model": "ridge", "version": "v1", "metadata": {}}
+
+    store, state = _run_with_models(monkeypatch, tmp_path, load)
+    failed = {"aqi", "wind_speed_ms", "uv_index", "humidity_pct"}
+    assert set(state["failed_metrics"]) == failed
+    assert len(loads) == len(set(loads))  # a failed model is not tried again by the drift agent
+    assert set(store.read(FORECASTS)["metric"]) == {t.name for t in TARGETS} - failed
+    assert state["persisted"] and not store.read(WEATHER_REPORTS).empty
+    log = store.read(AGENT_FAILURE_LOG)
+    assert len(log) == 4 and set(log["agent"]) == {"forecast"}
+    assert "private" not in str(log.to_dict())
+    saved = latest_shared_state(store, pd.Timestamp(state["now"]))
+    assert set(saved["failed_metrics"]) == failed
+
+
+def test_run_fails_when_no_model_works(monkeypatch, tmp_path):
+    def load(settings, target, root):
+        raise KeyError(target)
+
+    with pytest.raises(RuntimeError, match="no model could produce a forecast"):
+        _run_with_models(monkeypatch, tmp_path, load)
+
+
+def test_forecasts_carry_confidence_and_typical_error(monkeypatch, tmp_path):
+    metadata = {
+        "production_ready": True,
+        "test": {
+            "overall": {"r2": 0.9, "mae": 2.0, "roc_auc": 0.8, "angular_mae": 60.0},
+            "by_horizon": {"1": {"mae": 0.5}},
+        },
+    }
+    weak = {**metadata, "production_ready": False}
+
+    def load(settings, target, root):
+        about = weak if target == "precip_mm" else metadata
+        return _FlatModel(), {"model": "ridge", "version": "v1", "metadata": about}
+
+    store, _ = _run_with_models(monkeypatch, tmp_path, load)
+    rows = store.read(FORECASTS).set_index(["metric", "horizon"])
+    level = rows["confidence"].groupby("metric").first()
+    assert level["temperature_c"] == "high"
+    assert level["precip_mm"] == "low"  # failed the readiness gate
+    assert level["rain_probability"] == "medium"
+    assert level["wind_dir_deg"] == "low"  # 60 degrees off on average
+    assert rows.loc[("temperature_c", 1), "typical_error"] == 0.5
+    assert rows.loc[("temperature_c", 2), "typical_error"] == 2.0
+    assert pd.isna(rows.loc[("rain_probability", 1), "typical_error"])
+
+
+# --- what retraining sends to GitHub ------------------------------------------------
+
+
+def _github_run(monkeypatch, tmp_path, status):
+    posts = []
+
+    def post(url, headers, json, timeout):
+        posts.append((url.split("/repos/owner/repo/")[1], json, headers["Authorization"]))
+        kind = "issues" if url.endswith("/issues") else "dispatches"
+        return type("Response", (), {"status_code": status[kind]})()
+
+    monkeypatch.setattr(graph.requests, "post", post)
+    store = MemoryStore()
+    deps = AgentDependencies(
+        Settings(
+            _env_file=None,
+            local_data_dir=str(tmp_path),
+            gh_dispatch_token="T",
+            gh_repository="owner/repo",
+            gh_ref="main",
+        ),
+        store,
+        forecast_provider=_forecast_provider(),
+        llm_call=lambda model, prompt: "text",
+        drift_checker=lambda _: [_drift("aqi", "model")],
+    )
+    run = build_weather_graph(deps)
+    states = [run.invoke({"now": f"2026-01-01T{h:02d}:00:00Z"}) for h in (7, 8)]
+    return posts, states, store
+
+
+def test_retraining_starts_the_workflow_and_tells_the_team_once(monkeypatch, tmp_path):
+    posts, states, _ = _github_run(monkeypatch, tmp_path, {"dispatches": 204, "issues": 201})
+    assert [path for path, _, _ in posts] == [
+        "actions/workflows/training-pipeline.yml/dispatches", "issues",
+    ]
+    assert posts[0][1] == {"ref": "main", "inputs": {"mode": "full"}}
+    assert "| aqi | model | 2.000 | 1.500 |" in posts[1][1]["body"]
+    assert {auth for _, _, auth in posts} == {"Bearer T"}
+    assert states[0]["monitoring_notes"] == []
+
+
+def test_a_failed_message_does_not_undo_the_retraining_request(monkeypatch, tmp_path):
+    posts, states, store = _github_run(
+        monkeypatch, tmp_path, {"dispatches": 204, "issues": 403}
+    )
+    assert len(posts) == 2
+    assert states[0]["monitoring_notes"] == ["team notification failed (RuntimeError)"]
+    actions = store.read(DRIFT_LOG).sort_values("observed_at")["action_taken"]
+    assert list(actions) == ["retraining_requested", "retraining_cooldown"]
+
+
+def test_a_refused_dispatch_is_tried_again_next_hour(monkeypatch, tmp_path):
+    posts, _, store = _github_run(monkeypatch, tmp_path, {"dispatches": 403, "issues": 201})
+    assert [path for path, _, _ in posts].count("issues") == 0
+    assert set(store.read(DRIFT_LOG)["action_taken"]) == {"dispatch_failed"}
+    assert len(posts) == 2
+
+
+# --- forecasts that only come close to a hazard -------------------------------------
+
+
+@pytest.mark.parametrize("rule", ALERT_RULES, ids=lambda rule: rule.rule_id)
+def test_every_rule_warns_at_its_trigger_and_not_before(rule, tmp_path):
+    """Also covers cold and wind, which the city has not seen since 2024."""
+    trigger = rule.threshold if rule.trigger is None else rule.trigger
+    beyond = -1e-3 if rule.operator == "<" else 1e-3
+    run = lambda value: _agents(tmp_path, MemoryStore(), overrides={rule.metric: value})(  # noqa: E731
+        "2026-01-01 07:00"
+    )
+    state = run(trigger + beyond)
+    assert rule.rule_id in state["active_alerts"]
+    rows = [a for a in state["alerts"] if a["rule_id"] == rule.rule_id]
+    assert {a["audience"] for a in rows} == set(AUDIENCES)
+    assert {a["level"] for a in rows} == {rule.level}
+    assert rule.rule_id not in run(trigger - beyond)["active_alerts"]
+
+
+@pytest.mark.parametrize("rule", ALERT_RULES, ids=lambda rule: rule.rule_id)
+def test_a_trigger_is_never_stricter_than_the_hazard(rule):
+    if rule.trigger is not None:
+        assert rule.warns(rule.threshold + (-1e-6 if rule.operator == "<" else 1e-6))
+
+
+def test_an_alert_below_the_limit_says_what_could_happen():
+    heat = RULES["extreme_heat"]
+    when = pd.Timestamp("2026-06-01 10:00", tz="UTC")
+    close = template_alert("temperature_c", 39.0, when, "public", heat.rule_id)
+    assert "forecast at 39.0 °C" in close and "could rise above 40.0 °C" in close
+    reached = template_alert("temperature_c", 41.0, when, "public", heat.rule_id)
+    assert "could" not in reached
+    rain = template_alert("rain_probability", 0.35, when, "public", "rain_likely")
+    assert "rain is likely in the next 24 hours, with an hourly chance of 35%" in rain
+    assert "could" not in rain

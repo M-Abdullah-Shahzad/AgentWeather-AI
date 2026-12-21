@@ -67,6 +67,7 @@ class Incumbent:
     trained_at: datetime | None
     history_revised: bool = False
     other_sklearn: bool = False
+    same_method: bool = True  # trained the way this code trains (artifacts.METHOD)
 
 
 def decide(
@@ -85,7 +86,7 @@ def decide(
     if incumbent.history_revised:
         return True, None, "champion was trained on a different version of the history"
     score = incumbent.score
-    if incumbent.model != candidate_model:
+    if incumbent.model != candidate_model and incumbent.same_method:
         rescored = (same_folds or {}).get(incumbent.model or "")
         if rescored is not None and math.isfinite(rescored):
             score = rescored
@@ -209,6 +210,7 @@ class LocalModelRegistry:
                 _parse_time(stored.get("trained_at")),
                 history_revised(stored.get("history_levels"), metadata.get("history_levels")),
                 other_sklearn(_sklearn(stored), _sklearn(metadata)),
+                stored.get("method") == metadata.get("method"),
             )
         promoted, champion_score, reason = decide(
             incumbent, model_name, candidate_score, same_folds
@@ -289,6 +291,7 @@ class HopsworksModelRegistry:
                 _parse_time(about.get("trained_at")),
                 history_revised(about.get("history_levels"), metadata.get("history_levels")),
                 other_sklearn(about.get("scikit_learn"), _sklearn(metadata)),
+                about.get("method") == metadata.get("method"),
             )
         promoted, incumbent_score, reason = decide(
             incumbent, model_name, candidate_score, same_folds
@@ -311,6 +314,7 @@ class HopsworksModelRegistry:
                     "trained_at": metadata.get("trained_at"),
                     "history_levels": metadata.get("history_levels"),
                     "scikit_learn": _sklearn(metadata),
+                    "method": metadata.get("method"),
                 }
             ),
         )

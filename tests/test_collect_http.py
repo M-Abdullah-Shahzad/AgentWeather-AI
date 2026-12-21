@@ -113,7 +113,7 @@ def _patch_live(monkeypatch, *, uv=5.0, aqicn_fails=False):
 
 def test_collect_live_all_ok(monkeypatch):
     _patch_live(monkeypatch)
-    c = collect.collect_live(_settings())
+    c = collect.collect_live(_settings(openweather_one_call=True))
     assert c.status == {
         "owm_weather": "ok",
         "owm_air": "ok",
@@ -165,8 +165,20 @@ def test_live_and_recovered_hours_use_the_pollution_source_models_are_trained_on
 
 def test_collect_live_uv_falls_back_to_openmeteo(monkeypatch):
     _patch_live(monkeypatch, uv=None)
-    c = collect.collect_live(_settings())
+    c = collect.collect_live(_settings(openweather_one_call=True))
     assert c.status["owm_uv"] == "empty"
+    assert c.status["openmeteo_uv"] == "ok"
+
+
+def test_the_paid_uv_subscription_is_never_called_unless_switched_on(monkeypatch):
+    _patch_live(monkeypatch)
+
+    def not_allowed(*a):
+        raise AssertionError("One Call needs a payment card")
+
+    monkeypatch.setattr(collect.openweather, "fetch_uv_onecall", not_allowed)
+    c = collect.collect_live(_settings())
+    assert c.status["owm_uv"].startswith("skipped")
     assert c.status["openmeteo_uv"] == "ok"
 
 

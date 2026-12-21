@@ -48,6 +48,7 @@ def history_card(alerts: list[dict]) -> None:
                 }
             ),
             hide_index=True,
+            placeholder="–",
             alt="All alerts issued, newest first",
         )
 
@@ -83,6 +84,7 @@ def calls_card(calls: list[dict], failures: list[dict]) -> None:
             ),
             column_config={"Latency": st.column_config.NumberColumn(format="%.0f ms")},
             hide_index=True,
+            placeholder="–",
             alt="Language-model calls with result and latency",
         )
 

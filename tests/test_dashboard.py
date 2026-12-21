@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -18,6 +19,8 @@ FORECASTS = [
         "target_ts": f"2026-04-01T{hour:02d}:00:00Z",
         "horizon": horizon,
         "value": 20.0 + horizon / 10,
+        "confidence": "high",
+        "typical_error": 1.0,
         "forecast_at": "2026-04-01T00:00:00Z",
         "model": "ridge",
         "model_version": "1",
@@ -76,6 +79,25 @@ DRIFT = [
         "action_taken": "none",
     }
 ]
+QUALITY = {
+    "healthy": True,
+    "stale": False,
+    "latest_observation": "2026-04-01T00:00:00Z",
+    "staleness_hours": 1.0,
+    "hours_checked": 24,
+    "duplicate_hours": 0,
+    "missing_fraction": {},
+    "out_of_range": {},
+    "station": {
+        "hours_compared": 5,
+        "mean_difference": -3.0,
+        "mean_absolute_difference": 4.0,
+        "latest_station_aqi": 160.0,
+        "latest_station_ts": "2026-04-01T00:00:00Z",
+    },
+    "metrics_without_forecast": {},
+    "notes": [],
+}
 FEATURES = pd.DataFrame(
     {
         "ts": pd.date_range("2026-03-30", periods=48, freq="h", tz="UTC"),
@@ -128,6 +150,7 @@ def dashboard_data_fixtures(monkeypatch):
         "load_active_alerts": ALERTS,
         "load_latest_report": REPORT,
         "load_drift_events": DRIFT,
+        "load_quality": QUALITY,
         "load_agent_calls": CALLS,
         "load_agent_failures": FAILURES,
         "load_features": FEATURES,
@@ -361,3 +384,170 @@ def test_assistant_accepts_a_question_and_displays_its_answer(
         "role": "assistant",
         "content": "Grounded response",
     }
+
+
+def _text(app):
+    return " ".join(str(e.value) for kind in ("caption", "markdown", "info") for e in app.get(kind))
+
+
+def test_forecast_states_confidence_usual_error_and_missing_measures(
+    dashboard_data_fixtures, monkeypatch
+):
+    weak = [{**FORECASTS[0], "metric": "precip_mm", "value": 0.0, "confidence": "low"}]
+    monkeypatch.setattr(dashboard_data, "load_forecasts", lambda: FORECASTS + weak)
+    app = open_page("forecast")
+    text = _text(app)
+    assert "High confidence" in text or "Low confidence" in text
+    assert "Low confidence] Precipitation" in text
+    assert "usually within" in text
+    assert "no forecast for" in " ".join(w.value for w in app.warning)
+
+
+def test_drift_page_shows_input_problems_and_a_recent_retraining_request(
+    dashboard_data_fixtures, monkeypatch
+):
+    now = pd.Timestamp.now(tz="UTC").floor("h").isoformat()
+    event = {**DRIFT[0], "observed_at": now, "action_taken": "retraining_requested"}
+    bad = {
+        **QUALITY,
+        "healthy": False,
+        "stale": True,
+        "staleness_hours": 9.0,
+        "out_of_range": {"humidity_pct": 2},
+        "missing_fraction": {"pm2_5": 0.5},
+        "notes": ["no aqi forecast: the model cannot be loaded"],
+    }
+    monkeypatch.setattr(dashboard_data, "load_drift_events", lambda: [event])
+    monkeypatch.setattr(dashboard_data, "load_quality", lambda: bad)
+    text = _text(open_page("drift"))
+    assert "Retraining was requested" in text
+    for part in ("newest hour is 9 h old", "Humidity outside", "PM2.5 missing for 50%",
+                 "No aqi forecast"):
+        assert part in text
+
+
+def test_history_filters_and_explains_gaps(dashboard_data_fixtures):
+    app = open_page("history")
+    assert "There are no observations" in _text(app)  # the fixture has no air quality
+    app.selectbox(key="eda_metric").select("temperature_c").run()
+    metrics = {m.label: m.value for m in app.metric}
+    assert metrics["Lowest"] == "20.0 °C" and metrics["Highest"] == "24.7 °C"
+    assert metrics["Hours observed"] == "48"
+    assert "48 of 720 hours are available" in _text(app)
+
+
+def test_history_reads_through_the_api_when_one_is_configured(monkeypatch):
+    asked = {}
+
+    def get_json(base, path, params):
+        asked.update(path=path, params=params)
+        return [{"ts": "2026-04-01T00:00:00Z", "temperature_c": 20.0}]
+
+    monkeypatch.setenv("AGENTWEATHER_API_URL", "http://api:8000")
+    monkeypatch.setattr(dashboard_data, "_get_json", get_json)
+    monkeypatch.setattr(
+        dashboard_data, "_store", lambda: pytest.fail("the store must not be opened")
+    )
+    dashboard_data.load_features.clear()
+    try:
+        frame = dashboard_data.load_features(days=7)
+    finally:
+        dashboard_data.load_features.clear()
+    assert asked["path"] == "observations" and asked["params"]["limit"] == 168
+    assert str(frame["ts"].dt.tz) == "UTC"
+
+
+def test_assistant_stops_at_the_session_limit(dashboard_data_fixtures, monkeypatch):
+    monkeypatch.setattr(assistant, "SESSION_QUESTIONS", 1)
+    monkeypatch.setattr(assistant, "answer_weather_question", lambda *args: "Answer")
+    app = open_page("assistant")
+    app.chat_input[0].set_value("One?").run()
+    app.run()
+    assert app.chat_input[0].disabled
+    assert "free AI plan" in app.info[0].value
+
+
+def test_assistant_leaves_part_of_the_free_plan_for_the_agents(monkeypatch):
+    now = pd.Timestamp.now(tz="UTC")
+    recent = {"agent": "assistant", "called_at": now.isoformat()}
+    old = {"agent": "assistant", "called_at": (now - pd.Timedelta(2, unit="D")).isoformat()}
+    other = {"agent": "alert", "called_at": now.isoformat()}
+    settings = Settings(_env_file=None, assistant_daily_calls=2)
+    monkeypatch.setattr(dashboard_data, "log_llm_attempts", lambda *args: None)
+    asked = []
+
+    def ask(calls):
+        monkeypatch.setattr(dashboard_data, "load_agent_calls", lambda: calls)
+        return answer_weather_question(
+            "Warm?", FORECASTS, [], REPORT, settings,
+            lambda model, prompt: asked.append(model) or "AI answer",
+        )
+
+    assert ask([recent, old, other]) == "AI answer"
+    limited = ask([recent, recent])
+    assert "free AI answers are used up" in limited and "Verified weather summary." in limited
+    assert len(asked) == 1
+
+
+def test_every_loader_reads_the_store_and_the_api_alike(monkeypatch, tmp_path):
+    """Each page's data comes from the same named query with and without the API."""
+    from fastapi.testclient import TestClient
+
+    from agentweather.api.app import create_app
+    from agentweather.feature_store.store import MemoryStore
+
+    store = MemoryStore()
+    client = TestClient(create_app(store=store, settings=Settings(_env_file=None)))
+    monkeypatch.setattr(dashboard_data, "_store", lambda: store)
+    monkeypatch.setattr(dashboard_data, "_runs_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        dashboard_data.requests,
+        "get",
+        lambda url, params, timeout: client.get(url, params=params),
+    )
+    loaders = [
+        dashboard_data.load_forecasts,
+        dashboard_data.load_active_alerts,
+        dashboard_data.load_alerts,
+        dashboard_data.load_latest_report,
+        dashboard_data.load_drift_events,
+        dashboard_data.load_agent_calls,
+        dashboard_data.load_agent_failures,
+        dashboard_data.load_quality,
+        dashboard_data.load_evaluations,
+        dashboard_data.load_explanations,
+    ]
+    for loader in loaders:
+        monkeypatch.delenv("AGENTWEATHER_API_URL", raising=False)
+        loader.clear()
+        from_store = loader()
+        monkeypatch.setenv("AGENTWEATHER_API_URL", "http://testserver")
+        loader.clear()
+        assert loader() == from_store, loader.__name__
+        loader.clear()
+
+
+def test_results_of_older_runs_come_from_their_report_files(monkeypatch, tmp_path):
+    for run, explained in (("run-1", True), ("run-2", False)):
+        folder = tmp_path / run / "aqi"
+        folder.mkdir(parents=True)
+        (tmp_path / run / "report.json").write_text(json.dumps({"run": run}), encoding="utf-8")
+        if explained:
+            (folder / "explanation.json").write_text('{"target": "aqi"}', encoding="utf-8")
+    stored = {"evaluations": [{"run_id": "run-2", "mape": 1.0}], "explanations": []}
+    monkeypatch.setattr(dashboard_data, "_runs_dir", lambda: tmp_path)
+    monkeypatch.setattr(dashboard_data, "_fetch", lambda path, query, **kwargs: stored[query])
+    monkeypatch.setattr(
+        dashboard_data,
+        "evaluation_rows",
+        lambda report: pd.DataFrame([{"run_id": report["run"], "mape": float("nan")}]),
+    )
+    dashboard_data.load_evaluations.clear()
+    dashboard_data.load_explanations.clear()
+    assert dashboard_data.load_evaluations() == [
+        {"run_id": "run-2", "mape": 1.0},
+        {"run_id": "run-1", "mape": None},
+    ]
+    assert dashboard_data.load_explanations() == [{"target": "aqi"}]
+    dashboard_data.load_evaluations.clear()
+    dashboard_data.load_explanations.clear()

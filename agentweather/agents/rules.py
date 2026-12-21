@@ -7,34 +7,52 @@ import pandas as pd
 
 @dataclass(frozen=True)
 class AlertRule:
+    """A hazard and the forecast that warns of it.
+
+    `threshold` defines the hazard itself. Forecasts are averages of what may happen, so
+    they rarely reach extreme values even when the weather does; `trigger` is the less
+    extreme forecast at which the hazard is likely enough to warn. Triggers are chosen on
+    past forecasts by scripts/evaluate_alerts.py."""
+
     rule_id: str
     metric: str
     operator: str
     threshold: float
     level: str
     unit: str
+    trigger: float | None = None  # None: warn at the threshold
+
+    def _beyond(self, value: float, limit: float) -> bool:
+        if self.operator == ">":
+            return value > limit
+        if self.operator == ">=":
+            return value >= limit
+        if self.operator == "<":
+            return value < limit
+        raise ValueError(f"unsupported alert operator: {self.operator}")
 
     def matches(self, value: float) -> bool:
-        if self.operator == ">":
-            return value > self.threshold
-        if self.operator == ">=":
-            return value >= self.threshold
-        if self.operator == "<":
-            return value < self.threshold
-        raise ValueError(f"unsupported alert operator: {self.operator}")
+        """Whether an observed or forecast value is the hazard."""
+        return self._beyond(value, self.threshold)
+
+    def warns(self, value: float) -> bool:
+        """Whether a forecast value calls for an alert."""
+        return self._beyond(value, self.threshold if self.trigger is None else self.trigger)
 
 
 ALERT_RULES = (
-    AlertRule("aqi_unhealthy", "aqi", ">", 150.0, "high", "US AQI"),
-    AlertRule("extreme_heat", "temperature_c", ">", 40.0, "high", "°C"),
+    AlertRule("aqi_unhealthy", "aqi", ">", 150.0, "high", "US AQI", trigger=130.0),
+    AlertRule("extreme_heat", "temperature_c", ">", 40.0, "high", "°C", trigger=39.5),
     AlertRule("extreme_cold", "temperature_c", "<", -10.0, "high", "°C"),
-    AlertRule("heavy_precipitation", "precip_mm", ">", 10.0, "high", "mm/h"),
-    AlertRule("rain_likely", "rain_probability", ">=", 0.6, "moderate", "probability"),
-    AlertRule("high_humidity", "humidity_pct", ">", 90.0, "moderate", "%"),
-    AlertRule("low_humidity", "humidity_pct", "<", 20.0, "moderate", "%"),
-    AlertRule("extreme_uv", "uv_index", ">=", 8.0, "high", "index"),
+    AlertRule("heavy_precipitation", "precip_mm", ">", 10.0, "high", "mm/h", trigger=3.0),
+    AlertRule("rain_likely", "rain_probability", ">=", 0.6, "moderate", "probability", trigger=0.1),
+    AlertRule("high_humidity", "humidity_pct", ">", 90.0, "moderate", "%", trigger=86.0),
+    AlertRule("low_humidity", "humidity_pct", "<", 20.0, "moderate", "%", trigger=24.0),
+    AlertRule("extreme_uv", "uv_index", ">=", 8.0, "high", "index", trigger=7.5),
     AlertRule("strong_wind", "wind_speed_ms", ">", 17.0, "high", "m/s"),
 )
+
+RULES = {rule.rule_id: rule for rule in ALERT_RULES}
 
 AUDIENCES = ("public", "sensitive_groups", "outdoor_workers")
 METRIC_UNITS = {
@@ -62,7 +80,7 @@ RULE_NAMES = {
     "extreme_heat": "Extreme heat",
     "extreme_cold": "Extreme cold",
     "heavy_precipitation": "Heavy rain",
-    "rain_likely": "Rain likely",
+    "rain_likely": "Rain",
     "high_humidity": "High humidity",
     "low_humidity": "Low humidity",
     "extreme_uv": "Very high UV",
@@ -129,11 +147,29 @@ def template_alert(
 ) -> str:
     if audience not in AUDIENCES:
         raise ValueError(f"unsupported alert audience: {audience}")
+    if rule_id == "rain_likely":  # a small hourly chance adds up to likely rain over a day
+        return (
+            f"{RULE_NAMES[rule_id]} alert for {AUDIENCE_NAMES[audience]}: rain is likely in the "
+            f"next 24 hours, with an hourly chance of {format_value(metric, value)} from "
+            f"{format_time(target_time, timezone)}."
+        )
     return (
         f"{RULE_NAMES[rule_id]} alert for {AUDIENCE_NAMES[audience]}: "
         f"{METRIC_NAMES[metric].lower()} is forecast at {describe_value(metric, value)} "
-        f"from {format_time(target_time, timezone)}."
+        f"from {format_time(target_time, timezone)}{possible_limit(rule_id, value)}."
     )
+
+
+def possible_limit(rule_id: str, value: float) -> str:
+    """" and could rise above 40.0 °C" for a forecast that only comes close to the hazard.
+    A chance of rain is already a statement of what is possible."""
+    rule = RULES[rule_id]
+    if rule.metric == "rain_probability" or rule.matches(value):
+        return ""
+    direction = "fall below" if rule.operator == "<" else "rise above"
+    if rule.operator == ">=":
+        direction = "reach"
+    return f" and could {direction} {format_value(rule.metric, rule.threshold)}"
 
 
 def forecast_digest(forecasts: list[dict], timezone: str = "UTC") -> str:

@@ -27,6 +27,7 @@ from agentweather.agents.rules import (
     describe_value,
     forecast_digest,
     format_time,
+    possible_limit,
     template_alert,
     template_report,
 )
@@ -45,10 +46,11 @@ from agentweather.features.engineering import BASE_COLS
 from agentweather.features.schema import TS
 from agentweather.monitoring.drift import DriftResult, record_drift, seasonal_data_drift
 from agentweather.monitoring.quality import assess_quality
+from agentweather.training.confidence import confidence, typical_error
 from agentweather.training.dataset import prepare, usable
 from agentweather.training.inference import load_registered_champion
 from agentweather.training.metrics import brier, primary, rmse
-from agentweather.training.targets import BY_NAME, TARGETS
+from agentweather.training.targets import BY_NAME, TARGETS, Target
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +58,7 @@ HOUR = pd.Timedelta(1, unit="h")
 DAILY_REPORT_HOUR = 6  # local time
 # Matured forecasts needed before recent error is compared with validation error
 MIN_MATURED_FORECASTS = 24
+TRAINING_WORKFLOW = "training-pipeline.yml"
 
 
 class StaleFeaturesError(RuntimeError):
@@ -78,6 +81,7 @@ class WeatherState(TypedDict, total=False):
     drift_events: list[dict]
     drift_detected: bool
     data_quality: dict
+    failed_metrics: dict[str, str]  # metrics without a forecast this run, and why
     monitoring_notes: list[str]
     call_logs: list[dict]
     failure_logs: list[dict]
@@ -92,10 +96,12 @@ class AgentDependencies:
     llm_call: Callable[[str, str], str | LlmReply] | None = None
     drift_checker: Callable[[pd.Timestamp], list[DriftResult]] | None = None
     dispatch: Callable[[], None] | None = None
+    notify: Callable[[str, str], None] | None = None  # (title, body) to the team
     refresh: bool = False  # announce ongoing hazards and write the report again now
     clock: Callable[[], pd.Timestamp] = lambda: pd.Timestamp.now(tz="UTC")
     # Champions loaded this run, so Hopsworks models are downloaded once per run
     champions: dict[str, tuple[Any, dict]] = field(default_factory=dict)
+    failed_metrics: dict[str, str] = field(default_factory=dict)
 
 
 def _utc_hour(value) -> pd.Timestamp:
@@ -108,13 +114,32 @@ def _run_id(now: pd.Timestamp) -> str:
     return f"agentweather-{now:%Y%m%dT%H00Z}"
 
 
-def _champion(deps: AgentDependencies, target: str) -> tuple[Any, dict]:
-    """(model, registry entry) from the configured backend; KeyError when none exists."""
-    if target not in deps.champions:
-        deps.champions[target] = load_registered_champion(
-            deps.settings, target, f"{deps.settings.local_data_dir}/models"
-        )
-    return deps.champions[target]
+def _champion(deps: AgentDependencies, target: str) -> tuple[Any, dict] | None:
+    """(model, registry entry) from the configured backend, or None when the metric has no
+    model that loads. One bad model must not take the other forecasts down with it."""
+    if target not in deps.champions and target not in deps.failed_metrics:
+        try:
+            deps.champions[target] = load_registered_champion(
+                deps.settings, target, f"{deps.settings.local_data_dir}/models"
+            )
+        except Exception as exc:  # any storage or unpickling error: skip this metric
+            log.error("model for %s cannot be loaded (%s)", target, type(exc).__name__)
+            reason = "no model is registered" if isinstance(exc, KeyError) else (
+                f"the model cannot be loaded ({type(exc).__name__})"
+            )
+            deps.failed_metrics[target] = reason
+    return deps.champions.get(target)
+
+
+def _predict(model: Any, target: Target, frame: pd.DataFrame, origin: pd.Timestamp) -> np.ndarray:
+    """24 forecast values; an error when any of them is missing."""
+    values = model.predict(frame, pd.DatetimeIndex([origin]))[0]
+    if target.kind == "circular":
+        values = (np.degrees(np.arctan2(values[:, 0], values[:, 1])) % 360)[:, None]
+    values = np.asarray(values[:, 0], dtype="float64")
+    if not np.isfinite(values).all():
+        raise ValueError("the model returned missing values")
+    return values
 
 
 def _version(entry: dict) -> str:
@@ -139,12 +164,19 @@ def _forecast_from_champions(
         )
     forecasts = []
     for target in TARGETS:
-        model, entry = _champion(deps, target.name)
-        values = model.predict(frame, pd.DatetimeIndex([origin]))[0]
-        if target.kind == "circular":
-            directions = np.degrees(np.arctan2(values[:, 0], values[:, 1])) % 360
-            values = directions[:, None]
-        for horizon, output in enumerate(values, start=1):
+        champion = _champion(deps, target.name)
+        if champion is None:
+            continue
+        model, entry = champion
+        try:
+            values = _predict(model, target, frame, origin)
+        except Exception as exc:  # model boundary: the other metrics still go out
+            log.error("forecast of %s failed (%s)", target.name, type(exc).__name__)
+            deps.failed_metrics[target.name] = f"the forecast failed ({type(exc).__name__})"
+            continue
+        metadata = entry.get("metadata", {})
+        trust = confidence(target, metadata)
+        for horizon, value in enumerate(values, start=1):
             target_ts = origin + pd.Timedelta(horizon, unit="h")
             if target_ts < now:  # already over when the origin lags a few hours
                 continue
@@ -154,23 +186,30 @@ def _forecast_from_champions(
                     "metric": target.name,
                     "target_ts": target_ts,
                     "horizon": horizon,
-                    "value": float(output[0]),
+                    "value": float(value),
+                    "confidence": trust,
+                    "typical_error": typical_error(target, metadata, horizon),
                     "forecast_at": now,
                     "model": entry["model"],
                     "model_version": _version(entry),
                 }
             )
+    if not forecasts:
+        raise RuntimeError(
+            "no model could produce a forecast: "
+            + "; ".join(f"{metric}: {why}" for metric, why in deps.failed_metrics.items())
+        )
     return forecasts
 
 
 def _find_alert_contexts(forecasts: list[dict]) -> list[dict]:
-    """The first matching hour of every rule the forecast triggers."""
+    """The first hour that calls for an alert, for every rule."""
     contexts = []
     for rule in ALERT_RULES:
         matches = [
             row
             for row in forecasts
-            if row["metric"] == rule.metric and rule.matches(float(row["value"]))
+            if row["metric"] == rule.metric and rule.warns(float(row["value"]))
         ]
         if not matches:
             continue
@@ -217,10 +256,10 @@ def latest_shared_state(store: FeatureStore, now: pd.Timestamp) -> dict:
 def _data_drift(deps: AgentDependencies, now: pd.Timestamp):
     window = None
     for target in TARGETS:
-        try:
-            _, entry = _champion(deps, target.name)
-        except KeyError:
+        champion = _champion(deps, target.name)
+        if champion is None:
             continue
+        _, entry = champion
         window = entry.get("metadata", {}).get("training_window", {})
         break
     if window is None:
@@ -238,7 +277,7 @@ def _data_drift(deps: AgentDependencies, now: pd.Timestamp):
         now,
         pd.Timestamp(window["start"]),
         pd.Timestamp(window["end"]),
-        deps.settings.data_drift_psi_threshold,
+        deps.settings.data_drift_threshold,
     )
 
 
@@ -252,10 +291,10 @@ def _model_drift_from_ledger(deps: AgentDependencies, now: pd.Timestamp) -> list
     actuals = features.assign(**{TS: pd.to_datetime(features[TS], utc=True)}).set_index(TS)
     results = []
     for target in TARGETS:
-        try:
-            _, entry = _champion(deps, target.name)
-        except KeyError:
+        champion = _champion(deps, target.name)
+        if champion is None:
             continue
+        _, entry = champion
         overall = entry.get("metadata", {}).get("validation", {}).get("overall", {})
         baseline = overall.get(primary(target))
         if baseline is None or float(baseline) <= 0:
@@ -304,30 +343,62 @@ def _model_drift_from_ledger(deps: AgentDependencies, now: pd.Timestamp) -> list
     return results
 
 
-def _dispatch_retraining(deps: AgentDependencies, now: pd.Timestamp) -> None:
-    if deps.dispatch:
-        deps.dispatch()
-        return
+def _github(deps: AgentDependencies, path: str, payload: dict, expected: tuple[int, ...]) -> None:
+    """POST to this repository's GitHub API. In Actions the token is the workflow's own
+    short-lived one, limited to the permissions the workflow declares."""
     token = deps.settings.gh_dispatch_token.get_secret_value()
     if not token:
         raise RuntimeError("GH_DISPATCH_TOKEN is unset")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", deps.settings.gh_repository):
         raise ValueError("GH_REPOSITORY must be owner/repository")
     response = requests.post(
-        f"https://api.github.com/repos/{deps.settings.gh_repository}/dispatches",
+        f"https://api.github.com/repos/{deps.settings.gh_repository}/{path}",
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": "2022-11-28",
         },
-        json={
-            "event_type": "drift-detected",
-            "client_payload": {"triggered_at": now.isoformat()},
-        },
+        json=payload,
         timeout=10,
     )
-    if response.status_code != 204:
-        raise RuntimeError(f"GitHub repository dispatch returned HTTP {response.status_code}")
+    if response.status_code not in expected:
+        raise RuntimeError(f"GitHub returned HTTP {response.status_code} for {path}")
+
+
+def _dispatch_retraining(deps: AgentDependencies) -> None:
+    if deps.dispatch:
+        deps.dispatch()
+        return
+    _github(
+        deps,
+        f"actions/workflows/{TRAINING_WORKFLOW}/dispatches",
+        {"ref": deps.settings.gh_ref, "inputs": {"mode": "full"}},
+        (200, 204),
+    )
+
+
+def _notify_team(deps: AgentDependencies, now: pd.Timestamp, reasons: list[DriftResult]) -> None:
+    """Tell the team by opening a GitHub issue, which notifies everyone watching."""
+    title = f"Drift detected: retraining requested ({now:%Y-%m-%d %H:%M} UTC)"
+    rows = [
+        f"| {r.metric} | {r.drift_type} | {r.score:.3f} | {r.threshold:.3f} |" for r in reasons
+    ]
+    body = "\n".join(
+        [
+            "AgentWeather found drift and started the training pipeline. The new models "
+            "replace the current ones only if they score better on validation.",
+            "",
+            "| Metric | Type | Score | Limit |",
+            "|---|---|---|---|",
+            *rows,
+            "",
+            "Next step: check the training run, then close this issue.",
+        ]
+    )
+    if deps.notify:
+        deps.notify(title, body)
+    elif not deps.dispatch:  # a replaced dispatch never reaches GitHub, nor does this
+        _github(deps, "issues", {"title": title, "body": body}, (201,))
 
 
 def _retraining_actions(
@@ -355,12 +426,17 @@ def _retraining_actions(
         actions |= {k: "retraining_requested" if k in own else "retraining_cooldown" for k in keys}
         return actions, []
     try:
-        _dispatch_retraining(deps, now)
+        _dispatch_retraining(deps)
     except Exception as exc:  # dispatch boundary; preserve event and expose outcome
         log.error("retraining dispatch failed (%s)", type(exc).__name__)
         actions |= dict.fromkeys(keys, "dispatch_failed")
         return actions, [f"retraining dispatch failed ({type(exc).__name__})"]
     actions |= dict.fromkeys(keys, "retraining_requested")
+    try:
+        _notify_team(deps, now, reasons)
+    except Exception as exc:  # retraining is already running; only the message is missing
+        log.error("team notification failed (%s)", type(exc).__name__)
+        return actions, [f"team notification failed ({type(exc).__name__})"]
     return actions, []
 
 
@@ -431,13 +507,31 @@ def build_weather_graph(deps: AgentDependencies):
                     "target_ts": target_ts,
                     "horizon": horizon,
                     "value": value,
+                    "confidence": str(row.get("confidence", "unknown")),
+                    "typical_error": row.get("typical_error"),
                     "forecast_at": now,
                     "model": str(row.get("model", "unknown")),
                     "model_version": str(row.get("model_version", "unknown")),
                     "shared_state": "",
                 }
             )
-        return {"forecasts": normalized}
+        failed = dict(deps.failed_metrics)
+        return {
+            "forecasts": normalized,
+            "failed_metrics": failed,
+            "monitoring_notes": [f"no {metric} forecast: {why}" for metric, why in failed.items()],
+            "failure_logs": [
+                {
+                    "call_id": str(uuid5(NAMESPACE_URL, f"{state['run_id']}:forecast:{metric}")),
+                    "failed_at": now,
+                    "agent": "forecast",
+                    "error_type": "ModelUnavailable",
+                    "message": f"{metric}: {why}",
+                    "fallback_used": False,
+                }
+                for metric, why in failed.items()
+            ],
+        }
 
     def alert_agent(state: WeatherState) -> dict:
         now = _utc_hour(state["now"])
@@ -511,6 +605,7 @@ def build_weather_graph(deps: AgentDependencies):
             f"{RULE_NAMES[h['rule_id']]} ({h['level']} level): "
             f"{describe_value(h['metric'], h['value'])} "
             f"from {format_time(h['target_ts'], deps.settings.timezone)}"
+            f"{possible_limit(h['rule_id'], h['value'])}"
             for h in hazards
         ]
         prompt = (
@@ -582,6 +677,7 @@ def build_weather_graph(deps: AgentDependencies):
                 for e in state.get("drift_events", [])
                 if e["drifted"]
             ],
+            "failed_metrics": state.get("failed_metrics", {}),
             "data_quality": {k: quality.get(k) for k in ("healthy", "stale", "staleness_hours")},
             "monitoring_notes": state.get("monitoring_notes", []),
         }

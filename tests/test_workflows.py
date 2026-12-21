@@ -95,3 +95,51 @@ def test_training_and_serving_use_the_same_sklearn_minor_version():
         for name in ("requirements.txt", "requirements-pipeline.txt", "requirements-ci.txt")
     }
     assert len(pins) == 1 and "<" in pins.pop()
+
+
+def test_audit_is_a_job_that_branch_protection_can_require():
+    text = (WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8")
+    audit = text.split("\n  dependency-audit:\n", 1)[1].split("\n  docker:\n", 1)[0]
+    assert "pip-audit -r" in audit and 'exit "$failed"' in audit
+    for weakener in ("--ignore-vuln", "continue-on-error", "|| true", "\n    if:"):
+        assert weakener not in audit
+
+
+def test_the_drift_agent_needs_no_personal_token():
+    for path in (WORKFLOW, TRAINING_WORKFLOW):
+        text = path.read_text(encoding="utf-8")
+        assert "secrets.GH_DISPATCH_TOKEN" not in text
+        assert "GH_DISPATCH_TOKEN: ${{ github.token }}" in text
+        permissions = re.search(r"^permissions:\n((?:  .*\n)+)", text, re.M)[1]
+        granted = re.findall(r"^  (\w[\w-]*): (\w+)", permissions, re.M)
+        assert dict(granted) == {"contents": "read", "actions": "write", "issues": "write"}
+
+
+def test_every_requirements_file_installs_the_locked_versions():
+    root = WORKFLOW.parents[2]
+    names = [
+        *(p for p in root.glob("requirements*.txt")), root / "dashboard" / "requirements.txt",
+    ]
+    for path in names:
+        text = path.read_text(encoding="utf-8")
+        assert re.search(r"^-c (\.\./)?constraints\.txt", text, re.M) or "\n-r requ" in (
+            "\n" + text
+        ), path.name
+    pins = [
+        line for line in (root / "constraints.txt").read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert len(pins) > 50
+    assert all(re.fullmatch(r"[A-Za-z0-9._-]+==[A-Za-z0-9._+]+", pin) for pin in pins)
+
+
+def test_long_running_containers_get_only_the_settings_they_use():
+    text = (WORKFLOW.parents[2] / "docker-compose.yml").read_text(encoding="utf-8")
+    services = text.split("\nservices:\n", 1)[1]
+    api = services.split("\n  api:\n", 1)[1].split("\n  dashboard:\n", 1)[0]
+    dashboard = services.split("\n  dashboard:\n", 1)[1].split("\n  test:\n", 1)[0]
+    for service in (api, dashboard):
+        assert "env_file" not in service
+        for secret in ("OPENWEATHER_API_KEY", "AQICN_API_TOKEN", "GH_DISPATCH_TOKEN"):
+            assert secret not in service
+    assert "GROQ_API_KEY" not in api

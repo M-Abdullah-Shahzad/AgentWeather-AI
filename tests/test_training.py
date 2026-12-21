@@ -12,8 +12,11 @@ from agentweather.pipelines import core
 from agentweather.training import dataset as D
 from agentweather.training import metrics as M
 from agentweather.training.dataset import HOUR, MAX_HORIZON, Period
+from agentweather.training.evaluate import FoldForecast, summarize
 from agentweather.training.models.baselines import Climatology, Persistence, SeasonalPersistence
+from agentweather.training.models.blend import HorizonBlend
 from agentweather.training.models.tabular import TabularForecaster, gradient_boosting, ridge
+from agentweather.training.pipeline import learn_blend
 from agentweather.training.targets import BY_NAME, TARGETS
 from tests.training_fakes import synthetic_features
 
@@ -433,3 +436,79 @@ def test_readiness_gate():
 def test_too_little_history_is_refused(features):
     with pytest.raises(ValueError, match="not enough history"):
         D.chronological_split(D.prepare(features.tail(24 * 40)), val_days=10, test_days=10)
+
+
+# --- blend with the current value -----------------------------------------------------
+
+
+def _fold(name, seed, model_error, now_error_per_hour):
+    rng = np.random.default_rng(seed)
+    labels = rng.normal(20, 5, size=(60, 24, 1))
+    noise = rng.normal(size=(2, 60, 24, 1))
+    steps = np.arange(1, 25)[None, :, None]
+    model = FoldForecast(name, labels + noise[0] * model_error, labels)
+    now = FoldForecast(name, labels + noise[1] * now_error_per_hour * steps, labels)
+    return model, now
+
+
+def test_blend_trusts_the_current_value_early_and_the_model_later():
+    folds = [_fold(f"f{i}", i, 3.0, 0.5) for i in range(4)]
+    model, now = [m for m, _ in folds], [n for _, n in folds]
+    (weight, decay_h), blended = learn_blend(BY_NAME["temperature_c"], model, now)
+    assert weight >= 0.8
+    target = BY_NAME["temperature_c"]
+    plain, mixed = summarize("m", target, model)[0], summarize("m", target, blended)[0]
+    assert mixed.by_horizon[1]["rmse"] < 0.5 * plain.by_horizon[1]["rmse"]
+    assert mixed.overall["rmse"] < plain.overall["rmse"]
+    assert mixed.by_horizon[24]["rmse"] < 1.1 * plain.by_horizon[24]["rmse"]
+
+
+def test_blend_is_off_when_the_current_value_does_not_help():
+    folds = [_fold(f"f{i}", i, 0.1, 5.0) for i in range(4)]
+    (weight, _), blended = learn_blend(
+        BY_NAME["temperature_c"], [m for m, _ in folds], [n for _, n in folds]
+    )
+    assert weight == 0.0
+    np.testing.assert_allclose(blended[0].pred, folds[0][0].pred)
+
+
+def test_a_fold_is_scored_with_a_blend_learned_on_the_other_folds():
+    folds = [_fold(f"f{i}", i, 3.0, 0.5) for i in range(3)]
+    odd = _fold("odd", 9, 0.1, 9.0)  # here the current value is useless
+    model, now = [m for m, _ in [*folds, odd]], [n for _, n in [*folds, odd]]
+    _, blended = learn_blend(BY_NAME["temperature_c"], model, now)
+    # Its own labels would have switched the blend off; the score must show the damage
+    assert np.abs(blended[-1].pred - model[-1].pred).max() > 1
+    one_fold = learn_blend(BY_NAME["temperature_c"], model[:1], now[:1])
+    assert one_fold[0][0] == 0.0 and one_fold[1][0] is model[0]
+
+
+def test_blended_model_uses_the_value_at_the_origin(frame):
+    target = BY_NAME["temperature_c"]
+    periods = _periods(frame)
+    train = periods[0]
+    origins = periods[-1].origins(frame, 24)[:3]
+    all_now = HorizonBlend(Climatology(), 1.0, 1e9).fit(frame, target, train)
+    np.testing.assert_allclose(
+        all_now.predict(frame, origins), Persistence().fit(frame, target, train).predict(
+            frame, origins
+        )
+    )
+    off = HorizonBlend(Climatology(), 0.0, 1.0).fit(frame, target, train)
+    np.testing.assert_allclose(
+        off.predict(frame, origins), Climatology().fit(frame, target, train).predict(
+            frame, origins
+        )
+    )
+    assert all_now.params()["now_weight"] == 1.0 and all_now.name == "climatology"
+
+
+def test_explanation_of_a_blend_states_the_share_of_the_current_value(features, frame):
+    from agentweather.training.explainability import explain_latest_forecast
+    from agentweather.training.models.tabular import TabularForecaster, ridge
+
+    model = HorizonBlend(TabularForecaster("ridge", ridge(1.0), {}), 0.5, 23.0)
+    model.fit(frame, BY_NAME["temperature_c"], _periods(frame)[0])
+    result = explain_latest_forecast(model, features, max_background=20)
+    assert result["model"] == "ridge"
+    assert result["now_share"] == pytest.approx(0.5 * np.exp(-1))

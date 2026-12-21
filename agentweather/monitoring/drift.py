@@ -1,13 +1,12 @@
 """Statistical data and forecast-performance drift checks."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from uuid import NAMESPACE_URL, uuid5
 
 import numpy as np
 import pandas as pd
 from scipy.stats import ks_2samp
 
-from agentweather.config import Settings
 from agentweather.feature_store.schemas import DRIFT_LOG
 from agentweather.feature_store.store import FeatureStore
 
@@ -77,19 +76,72 @@ def compare_data(
     )
 
 
-# Data drift compares the live week with the same season in the training data. Hourly
-# weather is autocorrelated, so even an ordinary week has a high PSI against its season;
-# the threshold is therefore what ordinary weeks of that season reach.
+# Data drift compares the live week with ordinary weeks of the same season. Each signal is
+# judged on two things: its weekly average, after removing the usual daily cycle and the
+# season's trend, and its weekly spread (a stuck sensor has none). Both are counted in
+# standard deviations of past weeks, so a signal that varies a lot needs a larger change.
+# The limits come from scripts/evaluate_drift.py (docs/evaluation/drift.md).
 LIVE_DAYS = 7
 SEASON_HALF_WIDTH_DAYS = 45
-NORMAL_WEEK_QUANTILE = 0.95
 MIN_LIVE_ROWS = 48
+MIN_WEEK_ROWS = LIVE_DAYS * 12
 MIN_REFERENCE_WEEKS = 8
+SPREAD_WEIGHT = 0.7  # the spread varies more from week to week than the average
+MIN_SPREAD_SD = 0.1  # of the logarithm: spreads within about 10 % are always ordinary
+SKEWED = frozenset({"aqi", "pm2_5", "precip_mm"})  # many low values, a few very high
 
 
-def _same_season(index: pd.DatetimeIndex, now: pd.Timestamp) -> np.ndarray:
-    distance = np.abs(index.dayofyear.to_numpy() - now.dayofyear)
-    return np.minimum(distance, 365 - distance) <= SEASON_HALF_WIDTH_DAYS
+def _season_day(index: pd.DatetimeIndex, now: pd.Timestamp) -> np.ndarray:
+    """Days between each hour's date and today's date, ignoring the year (-182 to 182)."""
+    return (index.dayofyear.to_numpy() - now.dayofyear + 182) % 365 - 182
+
+
+def _seasonal_terms(index: pd.DatetimeIndex, now: pd.Timestamp) -> np.ndarray:
+    day = _season_day(index, now) / SEASON_HALF_WIDTH_DAYS
+    hour = 2 * np.pi * index.hour.to_numpy() / 24
+    return np.column_stack(
+        [np.ones(len(index)), day, day**2]
+        + [f(k * hour) for k in (1, 2) for f in (np.sin, np.cos)]
+    )
+
+
+def _weekly(values: pd.Series, statistic: str) -> pd.Series:
+    weeks = values.groupby(values.index.floor(f"{LIVE_DAYS}D"))
+    return weeks.agg(statistic)[weeks.size() >= MIN_WEEK_ROWS]
+
+
+def _compare_week(
+    column: str, reference: pd.Series, live: pd.Series, now: pd.Timestamp, threshold: float
+) -> DriftResult | None:
+    """The live week against past weeks, or None with too few of them."""
+    if column in SKEWED:
+        reference, live = np.log1p(reference.clip(lower=0)), np.log1p(live.clip(lower=0))
+    terms = _seasonal_terms(reference.index, now)
+    usual = np.linalg.lstsq(terms, reference.to_numpy(), rcond=None)[0]
+    averages = _weekly(reference - terms @ usual, "mean")
+    spreads = _weekly(reference, "std")
+    if len(averages) < MIN_REFERENCE_WEEKS:
+        return None
+    average_sd = max(float(averages.std()), 1e-9)
+    shift = float((live.to_numpy() - _seasonal_terms(live.index, now) @ usual).mean())
+    small = 0.05 * float(spreads.median()) + 1e-6  # keeps the logarithm of zero finite
+    logs = np.log(spreads + small)
+    spread = float(np.log(live.std() + small) - logs.median())
+    average_score = abs(shift) / average_sd
+    spread_score = abs(spread) / max(float(logs.std()), MIN_SPREAD_SD)
+    score = max(average_score, SPREAD_WEIGHT * spread_score)
+    return DriftResult(
+        metric=column,
+        drift_type="data",
+        score=score,
+        threshold=threshold,
+        drifted=score >= threshold,
+        detail={
+            "average_score": average_score,
+            "spread_score": spread_score,
+            "reference_weeks": float(len(averages)),
+        },
+    )
 
 
 def seasonal_data_drift(
@@ -98,32 +150,26 @@ def seasonal_data_drift(
     now: pd.Timestamp,
     train_start: pd.Timestamp,
     train_end: pd.Timestamp,
-    psi_floor: float = 0.2,
+    threshold: float = 2.5,
 ) -> tuple[list[DriftResult], list[str]]:
     """Drift of the last 7 days per column, plus notes on columns that can't be judged.
 
-    `features` is indexed by UTC hour. The threshold per column is the larger of
-    `psi_floor` and the 95th percentile of the PSI of past weeks in the same season."""
+    `features` is indexed by UTC hour."""
     week = pd.Timedelta(LIVE_DAYS, unit="D")
     live = features[(features.index > now - week) & (features.index <= now)]
     last_reference = min(train_end, now - week)
     reference = features[(features.index >= train_start) & (features.index <= last_reference)]
-    reference = reference[_same_season(reference.index, now)]
+    near = np.abs(_season_day(reference.index, now)) <= SEASON_HALF_WIDTH_DAYS
+    reference = reference[near]
     results, skipped = [], []
     for column in columns:
         cur, ref = live[column].dropna(), reference[column].dropna()
-        weeks = [
-            block
-            for _, block in ref.groupby(ref.index.floor(f"{LIVE_DAYS}D"))
-            if len(block) >= LIVE_DAYS * 12
-        ]
-        if len(cur) < MIN_LIVE_ROWS or len(weeks) < MIN_REFERENCE_WEEKS:
+        enough = len(cur) >= MIN_LIVE_ROWS and len(ref) >= MIN_REFERENCE_WEEKS * MIN_WEEK_ROWS
+        result = _compare_week(column, ref, cur, now, threshold) if enough else None
+        if result is None:
             skipped.append(column)
-            continue
-        normal = np.quantile(
-            [population_stability_index(ref, block) for block in weeks], NORMAL_WEEK_QUANTILE
-        )
-        results.append(compare_data(column, ref, cur, max(psi_floor, float(normal))))
+        else:
+            results.append(result)
     notes = (
         [f"insufficient history for data drift comparison: {', '.join(skipped)}"]
         if skipped
@@ -199,31 +245,3 @@ def record_drift(
         ]
     )
     return store.insert(DRIFT_LOG, rows)
-
-
-def monitor_features(
-    reference: pd.DataFrame,
-    current: pd.DataFrame,
-    settings: Settings,
-    store: FeatureStore | None = None,
-    observed_at=None,
-) -> list[DriftResult]:
-    results = []
-    for column in reference.columns.intersection(current.columns):
-        if not pd.api.types.is_numeric_dtype(reference[column]):
-            continue
-        results.append(
-            compare_data(
-                column,
-                reference[column],
-                current[column],
-                psi_threshold=settings.data_drift_psi_threshold,
-            )
-        )
-    if store is not None:
-        record_drift(store, results, observed_at)
-    return results
-
-
-def serialize_result(result: DriftResult) -> dict:
-    return asdict(result)

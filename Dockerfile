@@ -13,7 +13,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends binutils \
  && rm -rf /var/lib/apt/lists/*
 RUN python -m venv --without-pip /opt/venv
-COPY requirements-pipeline.txt requirements-service.txt /tmp/
+COPY constraints.txt requirements-pipeline.txt requirements-service.txt /tmp/
 # The pip cache lives in a BuildKit cache mount, so it speeds up rebuilds without
 # entering the image. The base image's pip installs into the venv (no pip inside it).
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -49,7 +49,7 @@ CMD ["check-config"]
 
 FROM runtime AS test
 USER root
-COPY requirements-ci.txt /tmp/
+COPY constraints.txt requirements-ci.txt /tmp/
 # The runtime venv has no pip of its own; use the base image's pip to install into it.
 RUN /usr/local/bin/python -m pip --python /opt/venv/bin/python install \
     --no-cache-dir --disable-pip-version-check -r /tmp/requirements-ci.txt

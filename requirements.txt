@@ -1,6 +1,7 @@
 # AgentWeather runtime dependencies (Python 3.13)
 
 # --- Core data ---
+-c constraints.txt  # exact tested versions
 numpy>=2.1
 pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0

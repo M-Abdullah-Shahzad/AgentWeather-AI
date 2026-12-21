@@ -262,3 +262,24 @@ def test_empty_insert_does_not_create_a_group(fake_hopsworks):
 def test_read_without_credentials_raises_instead_of_returning_nothing(fake_hopsworks):
     with pytest.raises(RuntimeError, match="must be set"):
         HopsworksStore(_settings(hopsworks_api_key="")).read(RAW_OBSERVATIONS)
+
+
+class FakeView:
+    deleted = False
+
+    def delete(self):
+        self.deleted = True
+
+
+def test_a_test_store_never_touches_the_production_feature_view(fake_hopsworks):
+    fs, _ = fake_hopsworks
+    views = {"weather_fv": FakeView(), "weather_fv_test": FakeView()}
+    fs.get_feature_view = lambda name, version: views.get(name)
+    for spec in (WEATHER_FEATURES, WEATHER_TARGETS):
+        fs.groups[f"{spec.name}_test"] = FakeFG(f"{spec.name}_test")
+    store = HopsworksStore(_settings(), suffix="_test")
+    store.ensure_feature_view(WEATHER_FV)
+    assert fs.views[0]["name"] == "weather_fv_test"
+    assert store.check()["weather_fv_test_v1"] == "exists"
+    store.delete_groups()
+    assert views["weather_fv_test"].deleted and not views["weather_fv"].deleted

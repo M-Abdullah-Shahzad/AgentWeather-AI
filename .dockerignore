@@ -6,6 +6,7 @@
 !.streamlit/config.toml
 !tests/
 !pyproject.toml
+!constraints.txt
 !requirements-pipeline.txt
 !requirements-service.txt
 !requirements-ci.txt

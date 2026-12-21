@@ -76,10 +76,16 @@ elif explanations:
                 else ""
             )
             st.caption(f"Model: {ui.MODEL_NAMES.get(item['model'], item['model'])}{made}")
+            if item.get("now_share", 0) >= 0.01:
+                st.caption(
+                    f"The bars explain the model's part of the forecast. "
+                    f"{item['now_share']:.0%} of it is simply the current value."
+                )
         with st.expander("All inputs", icon=":material/table_rows:"):
             st.dataframe(
                 frame.rename(columns={"input": "Input", "effect": "Effect"}),
                 column_config={"Effect": st.column_config.NumberColumn(format="%.3f")},
                 hide_index=True,
+                placeholder="–",
                 alt="Effect of every input on the forecast",
             )

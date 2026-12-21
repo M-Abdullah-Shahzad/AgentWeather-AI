@@ -287,3 +287,45 @@ def test_unreadable_champion_explains_what_to_do(tmp_path):
     path.write_bytes(b"not a model")
     with pytest.raises(RuntimeError, match="another scikit-learn version"):
         inference._load_model(path, "aqi")
+
+
+def test_score_of_a_champion_built_another_way_is_not_replaced_by_the_new_way():
+    # This run's "sarimax" score belongs to a blended model; the champion has no blend
+    old = Incumbent("sarimax", 0.80, NOW - timedelta(days=3), same_method=False)
+    promoted, score, _ = decide(old, "ridge", 0.60, {"sarimax": 0.50, "ridge": 0.60}, NOW)
+    assert promoted and score == 0.80
+
+
+def _registered(tmp_path, model):
+    run = tmp_path / "run"
+    (run / "aqi").mkdir(parents=True)
+    joblib.dump(model, run / "aqi" / "model.joblib")
+    registry = LocalModelRegistry(tmp_path / "models")
+    registry.promote("aqi", "ridge", "rmse", 1.0, run, {"run_id": "run-1"})
+    return str(registry.root)
+
+
+def test_loader_rejects_unknown_unregistered_and_mismatched_champions(tmp_path):
+    root = _registered(tmp_path, SimpleNamespace(target=SimpleNamespace(name="uv_index")))
+    with pytest.raises(KeyError, match="unknown forecast target"):
+        load_champion(root, "snow")
+    with pytest.raises(KeyError, match="no champion registered"):
+        load_champion(root, "uv_index")
+    with pytest.raises(RuntimeError, match="target mismatch"):
+        load_champion(root, "aqi")
+
+
+def test_hopsworks_loader_reports_a_missing_model_or_file(tmp_path, monkeypatch):
+    settings = Settings(_env_file=None, feature_store_backend="hopsworks")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    registered = SimpleNamespace(download=lambda local_path: str(empty))
+    monkeypatch.setattr(inference, "open_hopsworks_registry", lambda settings: None)
+    with pytest.raises(KeyError, match="unknown forecast target"):
+        load_registered_champion(settings, "snow", tmp_path)
+    monkeypatch.setattr(inference, "hopsworks_champion", lambda registry, target: None)
+    with pytest.raises(KeyError, match="no Hopsworks champion"):
+        load_registered_champion(settings, "aqi", tmp_path)
+    monkeypatch.setattr(inference, "hopsworks_champion", lambda registry, target: registered)
+    with pytest.raises(FileNotFoundError, match="artifact missing"):
+        load_registered_champion(settings, "aqi", tmp_path)

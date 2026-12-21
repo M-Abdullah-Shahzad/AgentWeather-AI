@@ -33,5 +33,8 @@ chartCategoricalColors = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b",
 backgroundColor = "#141b26"
 secondaryBackgroundColor = "#1e2836"
 
+[client]
+toolbarMode = "minimal"  # no developer menu for visitors
+
 [browser]
 gatherUsageStats = false

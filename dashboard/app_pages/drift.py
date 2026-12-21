@@ -81,8 +81,60 @@ def events_card(events: pd.DataFrame) -> None:
                 for column in ("Score", "Threshold")
             },
             hide_index=True,
+            placeholder="–",
             alt="Drift events with score, threshold and action",
         )
+
+
+def retraining_banner(events: pd.DataFrame) -> None:
+    requested = events[events["action_taken"] == "retraining_requested"]
+    if requested.empty:
+        return
+    newest = requested["observed_at"].max()
+    if pd.Timestamp.now(tz="UTC") - newest > pd.Timedelta(2, unit="D"):
+        return
+    signals = requested[requested["observed_at"] == newest]["metric"].map(ui.feature_label)
+    st.info(
+        f"Retraining was requested {ui.ago(newest)} because of {', '.join(sorted(signals))}. "
+        "New models replace the current ones only if they score better.",
+        icon=":material/model_training:",
+    )
+
+
+def quality_card(quality: dict) -> None:
+    station = quality["station"]
+    with ui.card("Input data", "Checks on the last 24 hours of observations."):
+        if quality["healthy"]:
+            st.markdown(":green-badge[:material/check_circle: All checks passed]")
+        else:
+            problems = []
+            if quality["stale"]:
+                age = quality["staleness_hours"]
+                problems.append(
+                    "no recent observations" if age is None else f"newest hour is {age:.0f} h old"
+                )
+            if quality["duplicate_hours"]:
+                problems.append(f"{quality['duplicate_hours']} repeated hours")
+            problems += [
+                f"{ui.feature_label(name)} outside its possible range"
+                for name in quality["out_of_range"]
+            ]
+            problems += [
+                f"{ui.feature_label(name)} missing for {share:.0%} of hours"
+                for name, share in quality["missing_fraction"].items()
+                if share > 0.2 and name != "aqi_aqicn"
+            ]
+            st.markdown(f":orange-badge[:material/warning: Needs attention] {'; '.join(problems)}")
+        if station["hours_compared"]:
+            st.caption(
+                f"The calculated air quality index differs from the city's AQICN station by "
+                f"{station['mean_absolute_difference']:.0f} points on average "
+                f"({station['hours_compared']} hours compared in the last 7 days)."
+            )
+        else:
+            st.caption("No AQICN station reading in the last 7 days to compare with.")
+        for note in quality["notes"]:
+            st.caption(f":material/info: {note[:1].upper()}{note[1:]}")
 
 
 ui.header("Drift", "Whether the weather or the models have moved away from what was learned.")
@@ -90,7 +142,11 @@ rows = ui.load(data.load_drift_events, "Drift events")
 if rows is not None:
     events = pd.DataFrame(rows, columns=COLUMNS)
     events["observed_at"] = pd.to_datetime(events["observed_at"], utc=True)
+    retraining_banner(events)
     summary(events)
+    quality = ui.load(data.load_quality, "Data quality")
+    if quality is not None:
+        quality_card(quality)
     if events.empty:
         with st.container(border=True):
             st.markdown(":green-badge[:material/check_circle: No drift recorded]")
@@ -101,9 +157,12 @@ if rows is not None:
     with st.expander("How drift is measured", icon=":material/help:"):
         st.markdown(
             "**Data drift** compares the last 7 days with the same season in the training data. "
-            "A signal drifts when it differs more than ordinary weeks of that season do. "
+            "It looks at the weekly average, without the usual daily cycle and the season's "
+            "trend, and at how much the values vary, which exposes a stuck sensor. The score "
+            "counts standard deviations from an ordinary week. "
             "Retraining is requested when several signals drift together.\n\n"
             "**Model drift** compares the error of last week's forecasts with the error measured "
             "in validation. One drifting model is enough to request retraining.\n\n"
-            "Retraining is requested at most once per cooldown period (a day by default)."
+            "Retraining is requested at most once per cooldown period (a day by default), and a "
+            "GitHub issue tells the team."
         )

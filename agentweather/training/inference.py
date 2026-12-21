@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 import joblib
-import pandas as pd
 
 from agentweather.config import Settings
 from agentweather.training.metrics import primary
@@ -45,16 +44,6 @@ def load_champion(registry_root: str, target: str):
     if getattr(model, "target", None) is not None and model.target.name != target:
         raise RuntimeError(f"champion model target mismatch: expected {target}")
     return model, entry
-
-
-def predict_champion(registry_root: str, target: str, frame: pd.DataFrame, origin: pd.Timestamp):
-    model, entry = load_champion(registry_root, target)
-    origin = pd.Timestamp(origin)
-    origin = origin.tz_localize("UTC") if origin.tzinfo is None else origin.tz_convert("UTC")
-    if origin not in frame.index:
-        raise KeyError(f"inference origin missing: {origin}")
-    predictions = model.predict(frame, pd.DatetimeIndex([origin]))[0]
-    return predictions, entry
 
 
 def load_registered_champion(

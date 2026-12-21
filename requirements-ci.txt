@@ -1,4 +1,5 @@
 # Lightweight set for CI lint + unit tests (heavy ML/infra libs are mocked or not imported by tests)
+-c constraints.txt  # exact tested versions
 numpy>=2.1
 pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0  # local Feature Store (Parquet)

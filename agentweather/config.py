@@ -35,6 +35,9 @@ class Settings(BaseSettings):
 
     openweather_api_key: SecretStr = SecretStr("")
     aqicn_api_token: SecretStr = SecretStr("")
+    # One Call 3.0 is a separate OpenWeather subscription that needs a payment card. Off:
+    # the UV index comes from Open-Meteo, which is free.
+    openweather_one_call: bool = False
 
     # "local": Parquet files under LOCAL_DATA_DIR (no account needed); "hopsworks": the
     # managed Feature Store and Model Registry (needs HOPSWORKS_API_KEY / _PROJECT).
@@ -54,8 +57,12 @@ class Settings(BaseSettings):
     llm_model: str = "openai/gpt-oss-120b"
     llm_fallback_model: str = "openai/gpt-oss-20b"
     llm_timeout_seconds: int = 30
+    # Assistant attempts allowed in 24 h; the rest of the free plan's 100 requests per model
+    # is kept for reports and alerts
+    assistant_daily_calls: int = 40
 
-    data_drift_psi_threshold: float = 0.2
+    # Standard deviations from an ordinary week of the season (monitoring/drift.py)
+    data_drift_threshold: float = 2.5
     model_drift_ratio_threshold: float = 1.5
     # Data drift in this many signals at once requests retraining (model drift always does)
     data_drift_retrain_signals: int = 3
@@ -66,7 +73,10 @@ class Settings(BaseSettings):
     # An ongoing hazard is announced once, then repeated only after this long
     alert_repeat_hours: int = 24
 
+    # Starts the training workflow and opens the drift issue. GitHub Actions passes its own
+    # short-lived token (actions: write, issues: write), so no personal token is needed.
     gh_dispatch_token: SecretStr = SecretStr("")
+    gh_ref: str = "main"  # branch whose training workflow is started
     gh_repository: str = "M-Abdullah-Shahzad/AgentWeather-AI"
 
 

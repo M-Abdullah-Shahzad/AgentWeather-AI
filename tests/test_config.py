@@ -7,7 +7,7 @@ def test_targets_cover_all_six_metrics():
 
 
 def test_settings_defaults(monkeypatch):
-    monkeypatch.delenv("DATA_DRIFT_PSI_THRESHOLD", raising=False)
+    monkeypatch.delenv("DATA_DRIFT_THRESHOLD", raising=False)
     s = Settings(_env_file=None)
-    assert s.data_drift_psi_threshold == 0.2
+    assert s.data_drift_threshold == 2.5
     assert s.llm_fallback_model

@@ -37,8 +37,10 @@ from agentweather.training.pipeline import TargetResult, TrainingResult, skill
 
 LIBRARIES = ("numpy", "pandas", "scikit-learn", "statsmodels", "torch", "joblib")
 
-
 COMPLETE_YEAR_HOURS = 8500
+# How forecasts are built; raise it when scores of older champions stop being comparable.
+# 2: learned models are blended with the current value (models/blend.py)
+METHOD = 2
 
 
 def feature_contract() -> dict[str, Any]:
@@ -118,6 +120,7 @@ def target_metadata(
             "model": tr.selected,
             "family": tr.model.family,
             "params": tr.params.get(tr.selected, {}),
+            "method": METHOD,
             "primary_metric": metric,
             "validation": tr.validation[tr.selected].to_dict(),
             "validation_relative_to_persistence": tr.validation_relative[tr.selected],

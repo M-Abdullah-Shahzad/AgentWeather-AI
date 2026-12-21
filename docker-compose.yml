@@ -10,6 +10,15 @@
 
 name: agentweather
 
+# Each long-running service gets only the settings it uses, not the whole .env file. Blank
+# values count as unset.
+x-store: &store
+  FEATURE_STORE_BACKEND: ${FEATURE_STORE_BACKEND:-local}
+  HOPSWORKS_API_KEY: ${HOPSWORKS_API_KEY:-}
+  HOPSWORKS_PROJECT: ${HOPSWORKS_PROJECT:-}
+  HOPSWORKS_HOST: ${HOPSWORKS_HOST:-}
+  LOCAL_DATA_DIR: /app/data
+
 x-hardening: &hardening
   security_opt:
     - no-new-privileges:true
@@ -36,12 +45,8 @@ services:
       context: .
       target: runtime
     image: agentweather-app:local
-    env_file:
-      - path: .env
-        required: false
     environment:
-      FEATURE_STORE_BACKEND: ${FEATURE_STORE_BACKEND:-local}
-      LOCAL_DATA_DIR: /app/data
+      <<: *store
     entrypoint:
       - uvicorn
     command:
@@ -72,12 +77,15 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    env_file:
-      - path: .env
-        required: false
     environment:
-      FEATURE_STORE_BACKEND: ${FEATURE_STORE_BACKEND:-local}
-      LOCAL_DATA_DIR: /app/data
+      <<: *store
+      CITY_NAME: ${CITY_NAME:-}
+      TIMEZONE: ${TIMEZONE:-}
+      # The Assistant's AI answers (Groq free plan)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+      ASSISTANT_DAILY_CALLS: ${ASSISTANT_DAILY_CALLS:-}
       AGENTWEATHER_API_URL: http://api:8000
       STREAMLIT_SERVER_HEADLESS: "true"
       BROWSER_GATHER_USAGE_STATS: "false"

@@ -3,12 +3,13 @@
 import logging
 from collections.abc import Callable
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
+from agentweather.agents.rules import ALERT_RULES, AUDIENCES, METRIC_UNITS
 from agentweather.api.queries import (
     AgentCallRecord,
     AgentFailureRecord,
@@ -16,6 +17,8 @@ from agentweather.api.queries import (
     DriftRecord,
     EvaluationRecord,
     ForecastRecord,
+    ObservationRecord,
+    QualityRecord,
     ReportRecord,
     WeatherQueries,
 )
@@ -27,6 +30,15 @@ from agentweather.feature_store.store import FeatureStore
 log = logging.getLogger(__name__)
 
 Limit = Annotated[int, Query(ge=1, le=1000)]
+# One year of hours, so the history charts need one request
+ObservationLimit = Annotated[int, Query(ge=1, le=8784)]
+# Filters accept known values only: a typo is an error, not an empty result
+Metric = Literal[tuple(METRIC_UNITS)]
+Audience = Literal[AUDIENCES]
+Level = Literal[tuple(sorted({rule.level for rule in ALERT_RULES}))]
+CallingAgent = Literal["alert", "weather_report", "assistant"]
+FailingAgent = Literal["alert", "weather_report", "assistant", "forecast"]
+CallStatus = Literal["ok", "error"]
 
 
 class HealthResponse(BaseModel):
@@ -88,7 +100,7 @@ def create_app(
 
     @app.get("/api/v1/forecasts", response_model=list[ForecastRecord], tags=["weather"])
     def forecasts(
-        metric: str | None = None,
+        metric: Metric | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
         limit: Limit = 200,
@@ -101,8 +113,8 @@ def create_app(
 
     @app.get("/api/v1/alerts", response_model=list[AlertRecord], tags=["weather"])
     def alerts(
-        audience: str | None = None,
-        level: str | None = None,
+        audience: Audience | None = None,
+        level: Level | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
         limit: Limit = 200,
@@ -117,6 +129,19 @@ def create_app(
     @app.get("/api/v1/reports/latest", response_model=ReportRecord | None, tags=["weather"])
     def latest_report() -> dict | None:
         return _run("report query", queries.latest_report)
+
+    @app.get("/api/v1/observations", response_model=list[ObservationRecord], tags=["weather"])
+    def observations(
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: ObservationLimit = 168,
+    ) -> list[dict]:
+        first, last = _range(start, end)
+        return _run("observation query", lambda: queries.observations(first, last, limit))
+
+    @app.get("/api/v1/monitoring/quality", response_model=QualityRecord, tags=["monitoring"])
+    def quality() -> dict:
+        return _run("quality query", queries.quality)
 
     @app.get("/api/v1/monitoring/drift", response_model=list[DriftRecord], tags=["monitoring"])
     def drift_events(
@@ -137,8 +162,8 @@ def create_app(
 
     @app.get("/api/v1/agents/calls", response_model=list[AgentCallRecord], tags=["agents"])
     def agent_calls(
-        agent: str | None = None,
-        status: str | None = None,
+        agent: CallingAgent | None = None,
+        status: CallStatus | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
         limit: Limit = 200,
@@ -152,7 +177,7 @@ def create_app(
         "/api/v1/agents/failures", response_model=list[AgentFailureRecord], tags=["agents"]
     )
     def agent_failures(
-        agent: str | None = None,
+        agent: FailingAgent | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
         limit: Limit = 200,

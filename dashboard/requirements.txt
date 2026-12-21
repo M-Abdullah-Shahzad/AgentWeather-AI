@@ -1,5 +1,6 @@
 # Dashboard on a host such as Streamlit Community Cloud, which installs the requirements
 # file next to the entry point. Training libraries and Torch are not needed there.
+-c ../constraints.txt  # exact tested versions
 numpy>=2.1
 pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0

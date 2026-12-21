@@ -86,6 +86,25 @@ def conditions(forecasts: pd.DataFrame) -> None:
             )
 
 
+def trust(forecasts: pd.DataFrame) -> None:
+    """Which measures to read with care, and which are missing from this run."""
+    present = forecasts.drop_duplicates("metric").set_index("metric")["confidence"]
+    names = {level: [ui.METRIC_NAMES[m] for m in present.index[present == level]]
+             for level in ("low", "unknown")}
+    if names["low"]:
+        st.caption(
+            f"{ui.confidence_badge('low')} {', '.join(names['low'])}. These forecasts were "
+            "weak in testing, so treat them as a rough guide."
+        )
+    missing = [name for metric, name in ui.METRIC_NAMES.items() if metric not in present.index]
+    if missing:
+        st.warning(
+            f"This run has no forecast for: {', '.join(missing)}. The other measures are "
+            "complete.",
+            icon=":material/warning:",
+        )
+
+
 def hourly(forecasts: pd.DataFrame) -> None:
     metrics = [m for m in ui.METRIC_NAMES if m in set(forecasts["metric"])]
     with ui.card("Hour by hour"):
@@ -118,7 +137,12 @@ def hourly(forecasts: pd.DataFrame) -> None:
             unit="%" if percent else ui.METRIC_UNITS[metric],
         )
         model = rows.iloc[0]["model"]
-        st.caption(f"Model: {ui.MODEL_NAMES.get(model, model)}")
+        error = rows["typical_error"].astype("float64").mean()
+        usual = "" if pd.isna(error) else f" · usually within {ui.format_error(metric, error)}"
+        st.caption(
+            f"{ui.confidence_badge(rows.iloc[0]['confidence'])} "
+            f"Model: {ui.MODEL_NAMES.get(model, model)}{usual}"
+        )
         with st.expander("All measures as a table", icon=":material/table_rows:"):
             shown = [
                 ui.format_value(m, v)
@@ -131,6 +155,7 @@ def hourly(forecasts: pd.DataFrame) -> None:
             st.dataframe(
                 table.rename(columns=ui.METRIC_NAMES).rename_axis("Time").reset_index(),
                 hide_index=True,
+                placeholder="–",
                 alt="Hourly forecast values for every measure",
             )
 
@@ -158,6 +183,7 @@ elif rows:
     upcoming = frame[frame["target_ts"] >= this_hour]
     frame = frame if upcoming.empty else upcoming
     conditions(frame)
+    trust(frame)
     left, right = st.columns([3, 2])
     with left:
         report_card()

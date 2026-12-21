@@ -15,10 +15,14 @@ from agentweather.feature_store.schemas import (
     FORECASTS,
     MODEL_EVALUATIONS,
     MODEL_EXPLANATIONS,
+    RAW_OBSERVATIONS,
+    WEATHER_FEATURES,
     WEATHER_REPORTS,
     FeatureGroupSpec,
 )
 from agentweather.feature_store.store import FeatureStore
+from agentweather.features.schema import TS
+from agentweather.monitoring.quality import assess_quality
 
 DAY = pd.Timedelta(24, unit="h")
 
@@ -29,9 +33,50 @@ class ForecastRecord(BaseModel):
     target_ts: datetime
     horizon: int
     value: float
+    confidence: str
+    typical_error: float | None
     forecast_at: datetime
     model: str
     model_version: str
+
+
+class ObservationRecord(BaseModel):
+    """One observed hour; gaps were filled when `imputed` is true."""
+
+    ts: datetime
+    aqi: float | None
+    temperature_c: float | None
+    precip_mm: float | None
+    humidity_pct: float | None
+    uv_index: float | None
+    wind_speed_ms: float | None
+    pressure_hpa: float | None
+    pm2_5: float | None
+    imputed: bool
+
+
+class StationCheck(BaseModel):
+    """Computed air quality against the city's AQICN station, a separate measurement."""
+
+    hours_compared: int
+    mean_difference: float | None  # computed minus station
+    mean_absolute_difference: float | None
+    latest_station_aqi: float | None
+    latest_station_ts: datetime | None
+
+
+class QualityRecord(BaseModel):
+    healthy: bool
+    stale: bool
+    latest_observation: datetime | None
+    staleness_hours: float | None
+    hours_checked: int
+    duplicate_hours: int
+    missing_fraction: dict[str, float]  # columns with gaps only
+    out_of_range: dict[str, int]
+    station: StationCheck
+    metrics_without_forecast: dict[str, str]
+    notes: list[str]
 
 
 class AlertRecord(BaseModel):
@@ -135,6 +180,58 @@ class WeatherQueries:
                 .tail(limit)
             )
         return _records(frame, ForecastRecord)
+
+    def observations(self, start=None, end=None, limit: int = 168) -> list[dict]:
+        """The newest `limit` observed hours, oldest first."""
+        if start is None and end is None:
+            start = _now(None) - pd.Timedelta(limit, unit="h")
+        frame = self.store.read(WEATHER_FEATURES, start, end)
+        if frame.empty:
+            return []
+        frame = frame.sort_values(TS).drop_duplicates(TS, keep="last").tail(limit)
+        return _records(
+            frame.assign(imputed=frame["imputed_flags"].fillna(0).astype("int64") != 0),
+            ObservationRecord,
+        )
+
+    def quality(self, now: pd.Timestamp | None = None) -> dict:
+        """Input checks for the last 24 h, the station comparison for the last 7 days and
+        what the newest agent run could not do."""
+        now = _now(now)
+        week = self.store.read(WEATHER_FEATURES, now - 7 * DAY, now)
+        state = latest_shared_state(self.store, now)
+        day = week[pd.to_datetime(week[TS], utc=True) > now - DAY]
+        report = assess_quality(day, now=now)
+        missing = {k: v for k, v in report.missing_fraction.items() if v > 0}
+        return QualityRecord(
+            healthy=report.healthy,
+            stale=report.stale,
+            latest_observation=report.latest_observation,
+            staleness_hours=report.staleness_hours,
+            hours_checked=report.rows,
+            duplicate_hours=report.duplicate_timestamps,
+            missing_fraction=missing,
+            out_of_range=report.out_of_range,
+            station=self._station(week, now),
+            metrics_without_forecast=state.get("failed_metrics", {}),
+            notes=state.get("monitoring_notes", []),
+        ).model_dump(mode="json")
+
+    def _station(self, features: pd.DataFrame, now: pd.Timestamp) -> StationCheck:
+        raw = self.store.read(RAW_OBSERVATIONS, now - 7 * DAY, now)
+        station = raw.assign(**{TS: pd.to_datetime(raw[TS], utc=True)})
+        station = station.dropna(subset=["aqi_aqicn"]).sort_values(TS)
+        station = station.drop_duplicates(TS, keep="last").set_index(TS)["aqi_aqicn"]
+        computed = features.assign(**{TS: pd.to_datetime(features[TS], utc=True)})
+        computed = computed.drop_duplicates(TS, keep="last").set_index(TS)["aqi"]
+        gap = (computed - station).dropna()
+        return StationCheck(
+            hours_compared=len(gap),
+            mean_difference=float(gap.mean()) if len(gap) else None,
+            mean_absolute_difference=float(gap.abs().mean()) if len(gap) else None,
+            latest_station_aqi=float(station.iloc[-1]) if len(station) else None,
+            latest_station_ts=station.index[-1] if len(station) else None,
+        )
 
     def alerts(
         self,

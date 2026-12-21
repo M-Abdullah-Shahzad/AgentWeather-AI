@@ -71,6 +71,9 @@ class FeatureViewSpec:
     # Returned with training/inference data but never used as model inputs
     helper_columns: tuple[str, ...]
 
+    def with_suffix(self, suffix: str) -> "FeatureViewSpec":
+        return replace(self, name=f"{self.name}{suffix}")
+
 
 def _kind_of(series: pd.Series) -> str:
     if isinstance(series.dtype, pd.DatetimeTZDtype) or pd.api.types.is_datetime64_any_dtype(series):
@@ -183,7 +186,7 @@ INGESTION_LOG = FeatureGroupSpec(
 
 FORECASTS = FeatureGroupSpec(
     name="forecasts",
-    version=1,
+    version=2,  # v2 adds confidence and typical_error
     primary_key=("run_id", "metric", "target_ts"),
     event_time="target_ts",
     columns=(
@@ -192,6 +195,8 @@ FORECASTS = FeatureGroupSpec(
         ("target_ts", "timestamp"),
         ("horizon", "int"),
         ("value", "float"),
+        ("confidence", "string"),  # high, medium, low or unknown (training/confidence.py)
+        ("typical_error", "float"),  # mean absolute error at this horizon; empty for rain chance
         ("forecast_at", "timestamp"),
         ("model", "string"),
         ("model_version", "string"),
@@ -272,7 +277,7 @@ AGENT_FAILURE_LOG = FeatureGroupSpec(
 
 DRIFT_LOG = FeatureGroupSpec(
     name="drift_log",
-    version=1,
+    version=2,  # v2: data drift scores have a new meaning (monitoring/drift.py)
     primary_key=("event_id",),
     event_time="observed_at",
     columns=(
@@ -372,12 +377,14 @@ SCHEMA_FINGERPRINTS: dict[tuple[str, int], str] = {
     ("weather_targets", 1): "99d85c2ad18ba1c0",
     ("ingestion_log", 1): "716cb85f48d9e6b4",
     ("forecasts", 1): "a125298431577176",
+    ("forecasts", 2): "852e89900dd2d957",
     ("alerts", 1): "affee56d891a5d5e",
     ("weather_reports", 1): "db7020ed8b99de8e",
     ("agent_call_log", 1): "46039d56446e8337",
     ("agent_call_log", 2): "7854e4e3ca8b1f24",
     ("agent_failure_log", 1): "c2765eaeec76f549",
     ("drift_log", 1): "06aa7b10d769c500",
+    ("drift_log", 2): "06aa7b10d769c500",
     ("model_evaluations", 1): "3c7220854c97de23",
     ("model_explanations", 1): "4baf31c636850580",
     ("weather_fv", 1): "06ccd00ae388dd74",

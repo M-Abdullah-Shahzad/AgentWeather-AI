@@ -100,7 +100,10 @@ def collect_live(s: Settings, now: pd.Timestamp | None = None) -> Collection:
         c.add("owm_weather", lambda: openweather.fetch_current_weather(lat, lon, owm_key))
         c.add("owm_air", lambda: openweather.fetch_air_pollution(lat, lon, owm_key))
         _add_recent_pollution(c, s, LIVE_OVERLAP_HOURS)
-        c.add("owm_uv", lambda: openweather.fetch_uv_onecall(lat, lon, owm_key))
+        if s.openweather_one_call:
+            c.add("owm_uv", lambda: openweather.fetch_uv_onecall(lat, lon, owm_key))
+        else:  # Open-Meteo supplies the UV index below
+            c.status["owm_uv"] = "skipped: OPENWEATHER_ONE_CALL is off"
     else:
         c.status["openweather"] = "skipped: no OPENWEATHER_API_KEY"
     c.add("openmeteo_weather", lambda: openmeteo.fetch_recent_weather(lat, lon))

@@ -131,3 +131,30 @@ def test_recording_the_same_hour_twice_keeps_one_event():
     record_drift(store, [shifted], now)
     record_drift(store, [shifted], now)
     assert len(store.read(DRIFT_LOG)) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [lambda s: s + 10, lambda s: s * 1.8 + 32, lambda s: s * 0 + s.iloc[0]],
+    ids=["10 °C too high", "Fahrenheit", "stuck sensor"],
+)
+def test_a_broken_sensor_is_data_drift(change):
+    frame = _three_years()
+    end = frame.index[-1]
+    broken = frame.copy()
+    broken.iloc[-168:, 0] = change(broken["temperature_c"].iloc[-168:])
+    before, _ = seasonal_data_drift(frame, ["temperature_c"], end, frame.index[0], end)
+    after, _ = seasonal_data_drift(broken, ["temperature_c"], end, frame.index[0], end)
+    assert not before[0].drifted
+    assert after[0].drifted and after[0].score > before[0].score
+
+
+def test_a_dry_week_is_not_rain_drift():
+    index = pd.date_range("2024-01-01", "2026-12-01", freq="h", tz="UTC")
+    rng = np.random.default_rng(0)
+    rainy_week = rng.random(200)[np.arange(len(index)) // 168] < 0.5  # rain comes in spells
+    wet = rainy_week & (rng.random(len(index)) < 0.05)
+    frame = pd.DataFrame({"precip_mm": np.where(wet, rng.gamma(1, 2, len(index)), 0.0)}, index)
+    frame.iloc[-168:] = 0.0
+    results, _ = seasonal_data_drift(frame, ["precip_mm"], index[-1], index[0], index[-1])
+    assert not results[0].drifted

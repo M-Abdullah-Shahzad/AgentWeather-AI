@@ -16,10 +16,22 @@ for message in chat:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
-question = st.chat_input("Ask about the next 24 hours", max_chars=1000)
+asked = sum(message["role"] == "user" for message in chat)
+limited = asked >= assistant.SESSION_QUESTIONS
+question = st.chat_input(
+    "You have used all questions for this session" if limited else "Ask about the next 24 hours",
+    max_chars=1000,
+    disabled=limited,
+)
+if limited:
+    st.info(
+        f"Each session has {assistant.SESSION_QUESTIONS} questions, because the assistant runs "
+        "on a free AI plan. The Forecast page has all the details.",
+        icon=":material/info:",
+    )
 if not chat and not question:
     question = st.pills("Try asking", SUGGESTIONS, key="suggestion")
-if question:
+if question and not limited:
     forecasts = ui.load(data.load_forecasts, "The forecast")
     alerts = ui.load(data.load_active_alerts, "Alerts")
     report = ui.load(data.load_latest_report, "The weather report")

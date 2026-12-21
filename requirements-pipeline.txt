@@ -1,6 +1,7 @@
 # Dependencies for the Docker pipeline image: ingestion, features and the Hopsworks
 # client, daily training, SHAP and the LangGraph/Groq agent runtime. Streamlit
 # and FastAPI services are installed by their application deployment.
+-c constraints.txt  # exact tested versions
 numpy>=2.1
 pandas>=2.2,<3  # hopsworks requires pandas<3
 pyarrow>=17.0

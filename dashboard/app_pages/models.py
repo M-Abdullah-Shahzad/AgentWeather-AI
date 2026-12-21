@@ -52,6 +52,7 @@ def selected_card(chosen: pd.DataFrame) -> None:
                 },
             },
             hide_index=True,
+            placeholder="–",
             alt="Selected model and test scores for each forecast",
         )
 

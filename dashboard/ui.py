@@ -161,6 +161,29 @@ def level_badge(level: str) -> str:
     return f":{color}-badge[:material/warning: {level.capitalize()}]"
 
 
+def confidence_badge(level: str) -> str:
+    """Badge for the confidence of a forecast (agentweather/training/confidence.py)."""
+    color, icon = {
+        "high": ("green", "verified"),
+        "medium": ("blue", "check"),
+        "low": ("orange", "help"),
+    }.get(level, ("gray", "help"))
+    return f":{color}-badge[:material/{icon}: {level.capitalize()} confidence]"
+
+
+def format_error(metric: str, error: float) -> str:
+    """Typical error with its unit, with a decimal where a whole number would read 0."""
+    if metric == "aqi":
+        return f"{error:.0f} points"
+    if metric == "uv_index":
+        return f"{error:.1f}"
+    if metric == "humidity_pct":
+        return f"{error:.0f} points"
+    if metric == "precip_mm":
+        return f"{error:.2f} mm/h"
+    return format_value(metric, error)
+
+
 def sidebar() -> None:
     with st.sidebar:
         st.caption(
@@ -173,12 +196,18 @@ def sidebar() -> None:
 
 
 def alert_limits(metric: str, scale: float = 1) -> list[dict]:
-    """Reference lines at the alert thresholds of `metric`."""
+    """Reference lines at the hazard limits of `metric`. A chance of rain has no limit of its
+    own, so its line is the chance that raises the alert."""
+
+    def limit(rule) -> float:
+        is_chance = rule.metric == "rain_probability" and rule.trigger is not None
+        return rule.trigger if is_chance else rule.threshold
+
     return [
         {
-            "yAxis": rule.threshold * scale,
+            "yAxis": limit(rule) * scale,
             "label": {
-                "formatter": f"{RULE_NAMES[rule.rule_id]}: {format_value(metric, rule.threshold)}",
+                "formatter": f"{RULE_NAMES[rule.rule_id]}: {format_value(metric, limit(rule))}",
                 "position": "insideEndTop",
             },
         }

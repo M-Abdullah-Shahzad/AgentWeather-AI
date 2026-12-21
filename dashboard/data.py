@@ -82,9 +82,25 @@ def load_agent_failures() -> list[dict]:
     return _fetch("agents/failures", "agent_failures", limit=1000)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def load_quality() -> dict:
+    return _fetch("monitoring/quality", "quality")
+
+
 @st.cache_data(ttl=900, show_spinner="Loading observations")
 def load_features(days: int = 30) -> pd.DataFrame:
     end = pd.Timestamp.now(tz="UTC")
+    if os.environ.get("AGENTWEATHER_API_URL", ""):
+        start = end - pd.Timedelta(days, unit="D")
+        rows = _fetch(
+            "observations",
+            "observations",
+            start=start.isoformat(),
+            end=end.isoformat(),
+            limit=days * 24,
+        )
+        frame = pd.DataFrame(rows)
+        return frame.assign(ts=pd.to_datetime(frame["ts"], utc=True)) if rows else frame
     return _store().read(WEATHER_FEATURES, end - pd.Timedelta(days, unit="D"), end)
 
 

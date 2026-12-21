@@ -200,7 +200,7 @@ def cmd_train(s: Settings, args: argparse.Namespace) -> int:
 
     # Explanations first, so the registered artifact folder includes them
     for name, tr in result.results.items():
-        if isinstance(tr.model, TabularForecaster):
+        if isinstance(getattr(tr.model, "base", tr.model), TabularForecaster):
             explanation = explain_latest_forecast(tr.model, features)
             path = save_explanation(explanation, out / name / "explanation.json")
             print(f"explanation {name}: {path}")
@@ -243,7 +243,8 @@ def cmd_agents(s: Settings, refresh: bool = False) -> int:
     )
     for note in state.get("monitoring_notes", []):
         print(f"monitoring note: {note}")
-    return 0
+    # Everything else was saved; the exit code makes a partial run visible to the scheduler
+    return 1 if state.get("failed_metrics") else 0
 
 
 def _date(text: str) -> date:
