@@ -70,7 +70,7 @@ def explain_latest_forecast(
     learned model is explained; its share of the current value is reported beside it."""
     now_share = 0.0
     if isinstance(model, HorizonBlend):
-        now_share = model.weight * float(np.exp(-23 / model.decay_h))
+        now_share = float(model.now_shares()[-1])
         model = model.base
     if model.target is None:
         raise RuntimeError("model must be fitted before it can be explained")

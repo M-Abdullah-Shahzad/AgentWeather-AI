@@ -8,7 +8,8 @@ For each target:
    (RMSE, Brier score or angular MAE). Baselines compete too: if nothing beats
    persistence on validation, persistence is selected and the report says so.
    Each learned family is first blended with the current value for the early hours
-   (models/blend.py). A fold is scored with a blend chosen on the other folds only.
+   (models/blend.py), with a share for each hour ahead. A fold is scored with
+   shares chosen on the other folds only.
 4. Walk-forward test: every family's tuned configuration is refit before each test
    fold on all data up to it and scored on that fold. The test period is never used
    for any choice; it only reports how the choices generalise.
@@ -39,7 +40,7 @@ from agentweather.training.evaluate import (
 from agentweather.training.metrics import primary, score
 from agentweather.training.models.base import Forecaster, NotApplicable
 from agentweather.training.models.baselines import Climatology, Persistence, SeasonalPersistence
-from agentweather.training.models.blend import SETTINGS, HorizonBlend, blend
+from agentweather.training.models.blend import PLAIN, SHARES, HorizonBlend, blend
 from agentweather.training.targets import BY_NAME, TARGETS, Target
 
 log = logging.getLogger(__name__)
@@ -144,33 +145,47 @@ def _ratio(errors: list[float], reference: list[float], pooled: bool) -> float:
 
 def learn_blend(
     target: Target, model: list[FoldForecast], now: list[FoldForecast]
-) -> tuple[tuple[float, float], list[FoldForecast]]:
-    """((weight, decay), the folds' blended forecasts). The weight and decay come from all
-    folds; each returned fold uses the ones chosen without it, so its score stays honest.
-    One fold alone cannot do both, so the model is then left as it is."""
+) -> tuple[np.ndarray, list[FoldForecast]]:
+    """(share of the current value for each hour ahead, the folds' blended forecasts).
+    Each hour's share is the one with the lowest error relative to persistence at that
+    hour, over all folds; each returned fold uses the shares chosen without it, so its
+    score stays honest. One fold alone cannot do both, so the model is then left as it is."""
     if len(model) < 2:
-        return SETTINGS[0], model
+        return PLAIN.copy(), model
     metric = primary(target)
-    reference = [score(target, n.labels, n.pred)[metric] for n in now]
-    errors = [
-        [
-            score(target, m.labels, blend(m.pred, n.pred, *setting, target))[metric]
-            for m, n in zip(model, now, strict=True)
-        ]
-        for setting in SETTINGS
-    ]
+    hours = range(len(PLAIN))
 
-    def best(folds: list[int]) -> tuple[float, float]:
-        ratios = [
-            _ratio([row[i] for i in folds], [reference[i] for i in folds], target.mostly_zero)
-            for row in errors
+    def error(pred: np.ndarray, labels: np.ndarray, hour: int) -> float:
+        return score(target, labels[:, hour : hour + 1], pred[:, hour : hour + 1])[metric]
+
+    # errors[share, fold, hour], against persistence's reference[fold, hour]
+    reference = np.array([[error(n.pred, n.labels, h) for h in hours] for n in now])
+    errors = np.array(
+        [
+            [
+                [error(mixed, m.labels, h) for h in hours]
+                for m, n in zip(model, now, strict=True)
+                for mixed in [blend(m.pred, n.pred, np.full(len(PLAIN), share), target)]
+            ]
+            for share in SHARES
         ]
-        return SETTINGS[int(np.nanargmin(ratios))] if np.isfinite(ratios).any() else SETTINGS[0]
+    )
+
+    def best(folds: list[int]) -> np.ndarray:
+        shares = PLAIN.copy()
+        for h in hours:
+            ratios = [
+                _ratio(list(row[folds, h]), list(reference[folds, h]), target.mostly_zero)
+                for row in errors
+            ]
+            if np.isfinite(ratios).any():  # on a tie the smaller share
+                shares[h] = SHARES[int(np.nanargmin(ratios))]
+        return shares
 
     every = list(range(len(model)))
     blended = [
         FoldForecast(
-            m.name, blend(m.pred, n.pred, *best([j for j in every if j != i]), target), m.labels
+            m.name, blend(m.pred, n.pred, best([j for j in every if j != i]), target), m.labels
         )
         for i, (m, n) in enumerate(zip(model, now, strict=True))
     ]
@@ -239,11 +254,11 @@ def train_target(
         rel, template, pooled, per_fold, forecasts = best
         params[family] = _describe(template)
         if family not in BASELINES:
-            (weight, decay_h), forecasts = learn_blend(target, forecasts, now)
+            shares, forecasts = learn_blend(target, forecasts, now)
             pooled, per_fold = summarize(family, target, forecasts)
             rel = relative(per_fold, reference, metric, pooled=target.mostly_zero)
-            template = HorizonBlend(template, weight, decay_h)
-            params[family] |= {"now_weight": weight, "now_decay_h": decay_h}
+            template = HorizonBlend(template, shares)
+            params[family] |= {"now_shares": [round(float(x), 2) for x in shares]}
         val_relative[family], tuned[family] = rel, template
         validation[family], val_folds_scores[family] = pooled, per_fold
         log.info("%s %s: validation relative %s=%.4f", target.name, family, metric, rel)

@@ -14,7 +14,7 @@ from agentweather.feature_store.schemas import (
     WEATHER_FV,
     WEATHER_TARGETS,
 )
-from agentweather.feature_store.store import HopsworksStore, StoreReadError
+from agentweather.feature_store.store import HopsworksStore, StoreReadError, StoreWriteError
 from agentweather.features.schema import TS
 from agentweather.pipelines import core
 from tests.pipeline_fakes import H0, collection
@@ -63,9 +63,11 @@ class FakeFG:
     def __init__(self, name, data=None):
         self.name, self.data = name, data
         self.inserts, self.filters, self.deleted = [], [], False
-        self.reads, self.read_errors = 0, []
+        self.reads, self.read_errors, self.write_errors = 0, [], []
 
     def insert(self, df, write_options):
+        if self.write_errors:
+            raise self.write_errors.pop(0)
         self.inserts.append((df, write_options))
 
     def get_feature(self, name):
@@ -122,7 +124,9 @@ def fake_hopsworks(monkeypatch):
         logins.append(kw)
         return Project()
 
-    monkeypatch.setitem(sys.modules, "hopsworks", types.SimpleNamespace(login=login))
+    hosts = types.SimpleNamespace(SAAS_HOST="serverless.example.org")
+    module = types.SimpleNamespace(login=login, constants=types.SimpleNamespace(HOSTS=hosts))
+    monkeypatch.setitem(sys.modules, "hopsworks", module)
     return fs, logins
 
 
@@ -131,11 +135,18 @@ def _settings(**kw):
     return Settings(_env_file=None, **{**base, **kw})
 
 
-def test_login_uses_settings_and_optional_host(fake_hopsworks):
+def test_login_always_names_the_host(fake_hopsworks, monkeypatch):
+    # GitHub Actions and Docker Compose pass an unset variable as an empty string. The
+    # client would read it from the environment and fail, so the host is always explicit.
+    monkeypatch.setenv("HOPSWORKS_HOST", "")
     fs, logins = fake_hopsworks
     HopsworksStore(_settings()).connect()
     HopsworksStore(_settings(hopsworks_host="hw.example.org")).connect()
-    assert logins[0] == {"project": "agentweather", "api_key_value": "HW-SECRET"}
+    assert logins[0] == {
+        "project": "agentweather",
+        "api_key_value": "HW-SECRET",
+        "host": "serverless.example.org",
+    }
     assert logins[1]["host"] == "hw.example.org"
 
 
@@ -195,6 +206,31 @@ def test_failed_read_raises_instead_of_reading_as_empty(fake_hopsworks):
         HopsworksStore(_settings(), sleep=waits.append).read(RAW_OBSERVATIONS)
     assert "HW-SECRET" not in str(err.value)
     assert fg.reads == 3 and waits == [2.0, 4.0]
+
+
+def test_failed_write_is_retried(fake_hopsworks):
+    # Seen live on 21 Dec: a passing storage error ended an agent run. Rows are upserted
+    # on the primary key, so writing them again cannot duplicate them.
+    fs, _ = fake_hopsworks
+    fg = fs.groups["raw_observations"] = FakeFG("raw_observations", None)
+    fg.write_errors = [OSError("Generic HdfsObjectStore error")]
+    waits = []
+    rows, _ = core.raw_rows(collection([H0]), "r1", H0)
+    n = HopsworksStore(_settings(), sleep=waits.append).insert(RAW_OBSERVATIONS, rows)
+    assert n == len(rows) and len(fg.inserts) == 1 and waits == [2.0]
+
+
+def test_write_that_keeps_failing_raises_without_the_message(fake_hopsworks):
+    fs, _ = fake_hopsworks
+    fg = fs.groups["raw_observations"] = FakeFG("raw_observations", None)
+    fg.write_errors = [OSError("token=HW-SECRET")] * 3
+    waits = []
+    with pytest.raises(StoreWriteError, match="after 3 attempts: OSError") as err:
+        HopsworksStore(_settings(), sleep=waits.append).insert(
+            RAW_OBSERVATIONS, core.raw_rows(collection([H0]), "r1", H0)[0]
+        )
+    assert "HW-SECRET" not in str(err.value)
+    assert not fg.inserts and waits == [2.0, 4.0]
 
 
 def test_group_lookup_errors_propagate(fake_hopsworks):

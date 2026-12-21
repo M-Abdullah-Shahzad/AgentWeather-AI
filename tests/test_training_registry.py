@@ -19,6 +19,13 @@ from agentweather.training.registry import (
 )
 
 
+def _hopsworks(project):
+    hosts = SimpleNamespace(SAAS_HOST="serverless.example.org")
+    return SimpleNamespace(
+        login=lambda **kwargs: project, constants=SimpleNamespace(HOSTS=hosts)
+    )
+
+
 def test_registry_gate_promotes_better_and_rejects_worse(tmp_path):
     run = tmp_path / "20260101T000000Z"
     for target in ("temperature_c",):
@@ -109,7 +116,7 @@ def test_hopsworks_registry_only_creates_a_better_model(tmp_path, monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "hopsworks",
-        type("Hopsworks", (), {"login": staticmethod(lambda **kwargs: project)})(),
+        _hopsworks(project),
     )
     run = tmp_path / "run"
     (run / "aqi").mkdir(parents=True)
@@ -179,7 +186,7 @@ def test_hopsworks_champion_loader_downloads_model_artifact(tmp_path, monkeypatc
     monkeypatch.setitem(
         sys.modules,
         "hopsworks",
-        type("Hopsworks", (), {"login": staticmethod(lambda **kwargs: project)})(),
+        _hopsworks(project),
     )
     settings = Settings(
         _env_file=None,
@@ -294,6 +301,16 @@ def test_score_of_a_champion_built_another_way_is_not_replaced_by_the_new_way():
     old = Incumbent("sarimax", 0.80, NOW - timedelta(days=3), same_method=False)
     promoted, score, _ = decide(old, "ridge", 0.60, {"sarimax": 0.50, "ridge": 0.60}, NOW)
     assert promoted and score == 0.80
+
+
+def test_the_same_model_trained_by_the_current_method_replaces_an_older_one():
+    old = Incumbent("gbm", 0.385, NOW - timedelta(days=6), same_method=False)
+    promoted, score, reason = decide(old, "gbm", 0.387, {"gbm": 0.387}, NOW)
+    assert promoted and score == 0.385 and "current method" in reason
+    # ...but not when it is clearly worse, nor when the champion was trained this way
+    assert not decide(old, "gbm", 0.385 * 1.06, None, NOW)[0]
+    same = Incumbent("gbm", 0.385, NOW - timedelta(days=6))
+    assert not decide(same, "gbm", 0.387, None, NOW)[0]
 
 
 def _registered(tmp_path, model):

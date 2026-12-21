@@ -77,7 +77,7 @@ and the monthly average for that hour.
 - Models learn the *change* from the same hour yesterday, because tree models cannot predict levels
   they have never seen.
 - One model covers all 24 hours, so it was weak at the next hour. It is now blended with the current
-  value, which counts most for the first hour and fades after it.
+  value, with a share chosen for each hour ahead: high for the next hour, lower later.
 - Rain has two models: how likely and how much. Wind direction is learned as two components, so
   359° and 1° are neighbours.
 
@@ -103,22 +103,29 @@ Humidity and UV kept their earlier models, because the new ones did not score be
 with every forecast: high when the model explains at least 75% of the variation, medium from 40%,
 low below that or when it fails the readiness checks (see `agentweather/training/confidence.py`).
 
-**Effect of the blend, one hour ahead**
+**Effect of the blend**
 
-Error one hour ahead on 2,071 forecasts between December 2025 and December 2026, each made by a model
-trained on earlier data only:
+Error on 2,049 forecasts between December 2025 and December 2026, each made by a model trained on
+earlier data only; the blend was chosen on the year before
+([evaluation/blend.md](evaluation/blend.md)). One hour ahead:
 
-| Output | Model alone | Blended | No change |
-|---|---|---|---|
-| Air quality index | 34.2 | 11.7 | **10.5** |
-| Temperature, °C | 1.52 | **1.05** | 1.19 |
-| Rain amount, mm/h | 0.57 | **0.49** | 0.54 |
-| Wind speed, m/s | 0.72 | **0.64** | 0.68 |
-| Chance of rain (Brier score) | 0.053 | **0.042** | 0.055 |
-| Humidity, points | 7.2 | not used yet | **5.6** |
+| Output | Model alone | One decaying share | Share per hour | No change |
+|---|---|---|---|---|
+| Air quality index | 32.8 | **20.5** | 20.6 | 22.4 |
+| Temperature, °C | 1.49 | 0.999 | **0.985** | 1.26 |
+| Humidity, points | 6.95 | 4.35 | **4.31** | 5.03 |
+| Wind speed, m/s | 0.649 | **0.543** | 0.549 | 0.611 |
+| Chance of rain (Brier score) | 0.0666 | **0.056** | **0.056** | 0.0717 |
+| Rain amount, mm/h | **0.524** | 0.53 | 0.53 | 0.693 |
 
-Humidity is the exception: its current model predates the blend and is worse than assuming no change
-for the first hour. A refit replaces any model older than 30 days.
+Both blends beat "no change" one hour ahead for every output. The share per hour is the method from
+21 December. In an earlier replay of the year, whose forecasts started at other hours, one decaying
+share was worse than "no change" for air quality (11.7 against 10.5) and the share per hour was not
+(10.4). Over all 24 hours the two methods differ by less than 1%.
+
+The humidity model in service predates the blend. The registry now replaces a model trained by an
+older method with the same model trained the current way, so the next training run on `main` brings
+the blend to humidity.
 
 SHAP explanations for each tree and linear model are on the dashboard page "Why this forecast".
 
@@ -149,8 +156,9 @@ settings are left out.
 | Heavy rain | 2% | 50% | **6%** | 0% |
 
 More hazards are announced at the price of more false alarms, most clearly for high humidity. The
-general rain alert was active before 78% of heavy rain. Extreme cold and strong wind did not occur, so
-those two alerts are untested on real data.
+general rain alert was active before 78% of heavy rain. Extreme cold and strong wind cannot be tested
+on real events: since 1940 Lahore's coldest night was −1.1 °C and its strongest hourly wind 12.4 m/s.
+Tests check that every rule warns just past its trigger and not just short of it.
 
 Forecasts are averages of what may happen, so they rarely reach extreme values. With alerts set at
 the hazard limit itself, rain was almost never announced. Each alert now warns at a less extreme
@@ -200,8 +208,10 @@ An alert whose numbers differ from the verified ones is discarded.
   [RELEASE_READINESS.md](RELEASE_READINESS.md).
 - **Heavy rain** cannot be forecast with this data. The models see that it will rain, not how hard,
   so the heavy-rain alert catches 6% of cases. The general rain alert was active before 78% of them.
-- **Humidity one hour ahead** is still worse than assuming no change, until its model is refitted by
-  14 January.
+  Open-Meteo's numerical weather forecasts, issued a day ahead, were tested as well: they catch 45%
+  of heavy rain, but only about one warning in four comes true.
+- **Air quality** in the source data often drops by 60 to 150 points between 06:00 and 07:00 UTC on
+  winter days. It comes from OpenWeather, the first source, and limits forecasts near that hour.
 - **Wind** is only slightly predictable here.
 - The public dashboard is not deployed yet.
 
@@ -210,7 +220,7 @@ An alert whose numbers differ from the verified ones is discarded.
 | Check | Result (21 December 2026) |
 |---|---|
 | Lint | Pass |
-| Unit and integration tests | 368 passed, 2 skipped, 94% coverage |
+| Unit and integration tests | 382 passed, 2 skipped, 94% coverage (368 in the release) |
 | Tests inside the Docker image | 357 passed, 13 skipped (files and packages the image leaves out) |
 | Docker | Builds; runs as non-root without secrets inside; API and all 7 dashboard pages work |
 | Live run | Ingest, agents with Groq, Hopsworks test tables and model registry |

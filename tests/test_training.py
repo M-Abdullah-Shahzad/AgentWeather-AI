@@ -454,8 +454,8 @@ def _fold(name, seed, model_error, now_error_per_hour):
 def test_blend_trusts_the_current_value_early_and_the_model_later():
     folds = [_fold(f"f{i}", i, 3.0, 0.5) for i in range(4)]
     model, now = [m for m, _ in folds], [n for _, n in folds]
-    (weight, decay_h), blended = learn_blend(BY_NAME["temperature_c"], model, now)
-    assert weight >= 0.8
+    shares, blended = learn_blend(BY_NAME["temperature_c"], model, now)
+    assert shares[0] >= 0.8 and shares[-1] <= 0.2
     target = BY_NAME["temperature_c"]
     plain, mixed = summarize("m", target, model)[0], summarize("m", target, blended)[0]
     assert mixed.by_horizon[1]["rmse"] < 0.5 * plain.by_horizon[1]["rmse"]
@@ -465,10 +465,10 @@ def test_blend_trusts_the_current_value_early_and_the_model_later():
 
 def test_blend_is_off_when_the_current_value_does_not_help():
     folds = [_fold(f"f{i}", i, 0.1, 5.0) for i in range(4)]
-    (weight, _), blended = learn_blend(
+    shares, blended = learn_blend(
         BY_NAME["temperature_c"], [m for m, _ in folds], [n for _, n in folds]
     )
-    assert weight == 0.0
+    assert not shares.any()
     np.testing.assert_allclose(blended[0].pred, folds[0][0].pred)
 
 
@@ -480,7 +480,24 @@ def test_a_fold_is_scored_with_a_blend_learned_on_the_other_folds():
     # Its own labels would have switched the blend off; the score must show the damage
     assert np.abs(blended[-1].pred - model[-1].pred).max() > 1
     one_fold = learn_blend(BY_NAME["temperature_c"], model[:1], now[:1])
-    assert one_fold[0][0] == 0.0 and one_fold[1][0] is model[0]
+    assert not one_fold[0].any() and one_fold[1][0] is model[0]
+
+
+def test_each_hour_ahead_gets_its_own_share_of_the_current_value():
+    # The current value is good for the next hour and again a day later (daily cycle),
+    # poor in between: no single decaying share can follow that
+    rng = np.random.default_rng(0)
+    hours = np.arange(1, 25)
+    now_error = np.where((hours <= 2) | (hours >= 23), 0.3, 6.0)[None, :, None]
+    model, now = [], []
+    for i in range(4):
+        labels = rng.normal(20, 5, size=(80, 24, 1))
+        noise = rng.normal(size=(2, 80, 24, 1))
+        model.append(FoldForecast(f"f{i}", labels + 2.0 * noise[0], labels))
+        now.append(FoldForecast(f"f{i}", labels + now_error * noise[1], labels))
+    shares, _ = learn_blend(BY_NAME["temperature_c"], model, now)
+    assert shares[0] >= 0.8 and shares[-1] >= 0.8
+    assert shares[11] <= 0.3
 
 
 def test_blended_model_uses_the_value_at_the_origin(frame):
@@ -488,27 +505,46 @@ def test_blended_model_uses_the_value_at_the_origin(frame):
     periods = _periods(frame)
     train = periods[0]
     origins = periods[-1].origins(frame, 24)[:3]
-    all_now = HorizonBlend(Climatology(), 1.0, 1e9).fit(frame, target, train)
+    all_now = HorizonBlend(Climatology(), np.ones(24)).fit(frame, target, train)
     np.testing.assert_allclose(
         all_now.predict(frame, origins), Persistence().fit(frame, target, train).predict(
             frame, origins
         )
     )
-    off = HorizonBlend(Climatology(), 0.0, 1.0).fit(frame, target, train)
+    off = HorizonBlend(Climatology(), np.zeros(24)).fit(frame, target, train)
     np.testing.assert_allclose(
         off.predict(frame, origins), Climatology().fit(frame, target, train).predict(
             frame, origins
         )
     )
-    assert all_now.params()["now_weight"] == 1.0 and all_now.name == "climatology"
+    assert all_now.params()["now_shares"] == [1.0] * 24 and all_now.name == "climatology"
+
+
+def test_a_blend_saved_with_one_decaying_share_still_forecasts(frame):
+    # Champions saved before per-hour shares (artifacts.METHOD 2) hold weight and decay
+    target = BY_NAME["temperature_c"]
+    periods = _periods(frame)
+    origins = periods[-1].origins(frame, 24)[:3]
+    fitted = HorizonBlend(Climatology(), np.zeros(24)).fit(frame, target, periods[0])
+    old = HorizonBlend.__new__(HorizonBlend)
+    old.__dict__ = {k: v for k, v in fitted.__dict__.items() if k != "shares"}
+    old.weight, old.decay_h = 0.6, 4.0
+    expected = 0.6 * np.exp(-np.arange(24) / 4.0)
+    np.testing.assert_allclose(old.now_shares(), expected)
+    np.testing.assert_allclose(
+        old.predict(frame, origins),
+        HorizonBlend(Climatology(), expected).fit(frame, target, periods[0]).predict(
+            frame, origins
+        ),
+    )
 
 
 def test_explanation_of_a_blend_states_the_share_of_the_current_value(features, frame):
     from agentweather.training.explainability import explain_latest_forecast
     from agentweather.training.models.tabular import TabularForecaster, ridge
 
-    model = HorizonBlend(TabularForecaster("ridge", ridge(1.0), {}), 0.5, 23.0)
+    model = HorizonBlend(TabularForecaster("ridge", ridge(1.0), {}), np.linspace(0.9, 0.3, 24))
     model.fit(frame, BY_NAME["temperature_c"], _periods(frame)[0])
     result = explain_latest_forecast(model, features, max_background=20)
     assert result["model"] == "ridge"
-    assert result["now_share"] == pytest.approx(0.5 * np.exp(-1))
+    assert result["now_share"] == pytest.approx(0.3)

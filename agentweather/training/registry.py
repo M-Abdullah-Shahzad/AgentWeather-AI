@@ -16,12 +16,17 @@ from pathlib import Path
 from typing import Any
 
 from agentweather.config import Settings
+from agentweather.hopsworks_login import login
 
 log = logging.getLogger(__name__)
 
 # The same model refit on newer data replaces a champion of this age even without a better
 # score, so the deployed parameters never fall far behind the data.
 MAX_CHAMPION_AGE = timedelta(days=30)
+
+# A champion trained by an older method (artifacts.METHOD) is replaced by the same model
+# trained the current way, unless that scores worse by more than this share.
+METHOD_CHANGE_TOLERANCE = 0.05
 
 # Yearly mean or spread moving by more than this share of the spread: history was revised
 REVISED_HISTORY_SHIFT = 0.05
@@ -94,6 +99,12 @@ def decide(
         return True, None, "champion has no comparable score"
     if candidate_score < score:
         return True, score, "validation score improved"
+    if (
+        incumbent.model == candidate_model
+        and not incumbent.same_method
+        and candidate_score <= score * (1 + METHOD_CHANGE_TOLERANCE)
+    ):
+        return True, score, "the same model, trained by the current method"
     age = (now or datetime.now(UTC)) - incumbent.trained_at if incumbent.trained_at else None
     if incumbent.model == candidate_model and age is not None and age > MAX_CHAMPION_AGE:
         return True, score, f"refit of a champion older than {MAX_CHAMPION_AGE.days} days"
@@ -109,15 +120,7 @@ def _parse_time(value: Any) -> datetime | None:
 
 
 def open_hopsworks_registry(settings: Settings):
-    key = settings.hopsworks_api_key.get_secret_value()
-    if not key or not settings.hopsworks_project:
-        raise RuntimeError("Hopsworks credentials are required for the managed model registry")
-    import hopsworks
-
-    kwargs = {"project": settings.hopsworks_project, "api_key_value": key}
-    if settings.hopsworks_host:
-        kwargs["host"] = settings.hopsworks_host
-    return hopsworks.login(**kwargs).get_model_registry()
+    return login(settings).get_model_registry()
 
 
 def hopsworks_champion(registry, target: str):
